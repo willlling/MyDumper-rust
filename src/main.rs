@@ -1,9 +1,8 @@
 use myloader_rs as plan;
 
-use plan::Plan;
+use plan::{compression::input, Plan};
 use std::{
     env,
-    fs::File,
     io::{self, Read},
     path::Path,
     process::{Command, ExitCode, Stdio},
@@ -13,7 +12,7 @@ use std::{
 
 const HELP: &str =
     "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
-Default: validate filenames and print the plan offline.
+Default: validate files and compression and print the plan offline.
 Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
 
 struct Target<'a> {
@@ -104,15 +103,6 @@ impl Target<'_> {
         println!("sent {name} ({count} bytes)");
         Ok(())
     }
-}
-
-fn input(path: &Path) -> io::Result<Box<dyn Read>> {
-    let file = File::open(path)?;
-    Ok(match path.extension().and_then(|s| s.to_str()) {
-        Some("gz") => Box::new(flate2::read::MultiGzDecoder::new(file)),
-        Some("zst") => Box::new(zstd::stream::read::Decoder::new(file)?),
-        _ => Box::new(file),
-    })
 }
 
 fn load_tables(

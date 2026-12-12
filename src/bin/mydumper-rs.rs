@@ -1,3 +1,4 @@
+use myloader_rs::compression::{Compression, Stream};
 use myloader_rs::{database, identifier, Plan, MAX_FILES};
 use mysql::{prelude::Queryable, Conn, OptsBuilder, Value};
 use std::{
@@ -14,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB --port PORT --rows-per-file N [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
+const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB --port PORT --rows-per-file N [--compress gzip|zstd] [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
 Reads MYDUMPER_USER and MYDUMPER_PASSWORD from the environment. Trusted loopback MySQL 8 only.";
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -54,18 +55,23 @@ struct Dump<'a> {
     dir: &'a Path,
     db: &'a str,
     rows: usize,
+    compression: Compression,
     written: AtomicUsize,
     cancelled: AtomicBool,
 }
 
 impl Dump<'_> {
-    fn create(&self, stem: &str) -> Result<BufWriter<File>> {
+    fn create(&self, stem: &str) -> Result<BufWriter<Stream<File>>> {
         if self.written.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
             return Err("too many SQL files".into());
         }
-        let mut out = BufWriter::new(File::create_new(
-            self.dir.join(format!("{}{stem}.native.sql", self.db)),
-        )?);
+        let mut out = self
+            .compression
+            .writer(File::create_new(self.dir.join(format!(
+                "{}{stem}.native.sql{}",
+                self.db,
+                self.compression.suffix()
+            )))?)?;
         writeln!(out, "{MODE}")?;
         Ok(out)
     }
@@ -433,9 +439,8 @@ fn literal(out: &mut impl Write, value: &Value, number: bool) -> Result<()> {
     Ok(())
 }
 
-fn finish(mut out: BufWriter<File>) -> Result<()> {
-    out.flush()?;
-    out.get_ref().sync_all()?;
+fn finish(out: BufWriter<Stream<File>>) -> Result<()> {
+    Stream::finish(out)?.sync_all()?;
     Ok(())
 }
 
@@ -465,6 +470,17 @@ fn run(args: &[String]) -> Result<()> {
         .ok()
         .filter(|&n| n > 0)
         .ok_or("invalid rows per file")?;
+    let (compression, extra) = match extra {
+        [flag, mode, rest @ ..] if flag == "--compress" => {
+            let compression = match mode.as_str() {
+                "gzip" => Compression::Gzip,
+                "zstd" => Compression::Zstd,
+                _ => return Err(HELP.into()),
+            };
+            (compression, rest)
+        }
+        _ => (Compression::Plain, extra),
+    };
     let (threads, split) = parallelism(extra)?;
     let dir = Path::new(dir);
     let mut builder = DirBuilder::new();
@@ -491,6 +507,7 @@ fn run(args: &[String]) -> Result<()> {
         dir,
         db,
         rows,
+        compression,
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
     }

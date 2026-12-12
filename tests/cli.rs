@@ -285,7 +285,7 @@ fn broken_streams_stop_before_tables() {
             let out = s.restore_dump("2");
             assert!(!out.status.success());
             assert!(String::from_utf8_lossy(&out.stderr).contains(&name));
-            assert!(!s.log().contains("--database="));
+            assert!(!s.0.join("log").exists());
         }
     }
 }
@@ -374,4 +374,126 @@ fn native_export_rejects_unsafe_names_and_existing_directories_offline() {
     );
     assert!(!run("new", "shop").status.success());
     assert!(s.0.join("new/dump.partial").exists());
+}
+
+#[test]
+fn compression_options_rejected_before_directory_creation() {
+    let s = Sandbox::new();
+    let dir = s.0.join("new");
+    for extra in [
+        "--compress",
+        "--compress gz",
+        "--compress none",
+        "--compress gzip --compress zstd",
+        "--compress gzip --threads 2",
+        "--compress zstd --allow-global-read-lock",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mydumper-rs"))
+            .env_clear()
+            .arg(&dir)
+            .args([
+                "--database",
+                "shop",
+                "--port",
+                "3307",
+                "--rows-per-file",
+                "2",
+            ])
+            .args(extra.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && !dir.exists(), "{extra}");
+    }
+}
+
+#[test]
+fn native_streams_verified_even_with_matching_manifest() {
+    use myloader_rs::{
+        compression::{Compression, Stream},
+        Plan,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    for mode in [Compression::Gzip, Compression::Zstd] {
+        let s = Sandbox::new();
+        let dir = s.0.join("dump");
+        s.add(&["dump.partial"]);
+        let mut manifest = String::from("mydumper-rs v1 sha256\n");
+        let mut expected = Vec::new();
+        let mut chunk = String::new();
+        for (stem, sql) in [
+            ("a-schema-create", "db"),
+            ("a.t-schema", "table"),
+            ("a.t.00000", "first"),
+            ("a.t.00001", "last"),
+        ] {
+            chunk = format!("{stem}.native.sql{}", mode.suffix());
+            let mut out = mode.writer(Vec::new()).unwrap();
+            out.write_all(sql.as_bytes()).unwrap();
+            let bytes = Stream::finish(out).unwrap();
+            fs::write(dir.join(&chunk), &bytes).unwrap();
+            expected.extend_from_slice(sql.as_bytes());
+            manifest.push_str(&format!(
+                "{:x} {} {chunk}\n",
+                Sha256::digest(&bytes),
+                bytes.len()
+            ));
+        }
+        let path = dir.join(&chunk);
+        let index = dir.join("mydumper-rs.manifest");
+        let original = fs::read(&path).unwrap();
+        let mut corrupt = original.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(&path, &corrupt).unwrap();
+        assert!(Plan::seal(&dir, 4).is_err());
+        assert!(dir.join("dump.partial").exists() && !index.exists());
+        fs::write(&path, &original).unwrap();
+        Plan::seal(&dir, 4).unwrap();
+        manifest.push_str("complete 4\n");
+        assert_eq!(fs::read_to_string(&index).unwrap(), manifest);
+        assert!(s.dry().status.success());
+        fs::remove_file(&index).unwrap();
+        assert!(!s.dry().status.success());
+        let mut truncated = original.clone();
+        truncated.pop();
+        for bad in [
+            corrupt,
+            truncated,
+            b"plain".to_vec(),
+            [original.clone(), vec![1]].concat(),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            let matching = manifest.replace(
+                &format!("{:x} {} {chunk}", Sha256::digest(&original), original.len()),
+                &format!("{:x} {} {chunk}", Sha256::digest(&bad), bad.len()),
+            );
+            fs::write(&index, matching).unwrap();
+            assert!(!s.dry().status.success());
+            let out = s.restore_dump("2");
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(&chunk));
+            assert!(!s.0.join("log").exists());
+        }
+        fs::write(&path, original).unwrap();
+        fs::write(&index, manifest).unwrap();
+        assert!(s.restore_dump("2").status.success());
+        assert_eq!(fs::read(s.0.join("sql")).unwrap(), expected);
+    }
+}
+
+#[test]
+fn stripped_or_swapped_compression_suffix_never_starts_mysql() {
+    for (kind, suffix) in [("gz", ""), ("zst", ""), ("gz", ".zst"), ("zst", ".gz")] {
+        let s = Sandbox::new();
+        s.add(&["a-schema-create.sql", "a.t-schema.sql"]);
+        fs::write(
+            s.0.join(format!("dump/a.t.0.sql{suffix}")),
+            compress(kind, b"row"),
+        )
+        .unwrap();
+        assert!(!s.dry().status.success());
+        assert!(!s.restore_dump("1").status.success());
+        assert!(!s.0.join("log").exists());
+    }
 }
