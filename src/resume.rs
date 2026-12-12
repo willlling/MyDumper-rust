@@ -11,6 +11,7 @@ use std::{
 };
 
 mod temporal;
+mod verify;
 use temporal::{Layout, EXPLICIT, UTC};
 
 const STATE: &str = "_myloader_rs_v1";
@@ -379,40 +380,44 @@ fn fingerprint(c: &mut Conn, b: &Backup, plan: &Plan, uuid: &str) -> Result<Stri
 }
 
 fn validate(c: &mut Conn, b: &Backup, plan: &Plan, receipt: &Path, binding: &str) -> Result<usize> {
-    let rows: Vec<(u64, String, String, u64)> =
-        sql(c.query("SELECT seq,name,digest,n FROM _myloader_rs_v1.chunks ORDER BY seq"))?;
-    let Some(((0, task, digest, 0), progress)) = rows.split_first() else {
+    // Decode VARBINARY ledger fields fallibly. A damaged prefix must not
+    // cause a driver conversion panic that prints the offending row.
+    let mut rows =
+        sql(c.query_iter("SELECT seq,name,digest,n FROM _myloader_rs_v1.chunks ORDER BY seq"))?
+            .map(|row| {
+                mysql::from_row_opt::<(u64, String, String, u64)>(sql(row)?)
+                    .map_err(|_| "invalid ledger row".to_owned())
+            });
+    let Some((0, task, digest, 0)) = rows.next().transpose()? else {
         return Err("missing ready marker".into());
     };
     let local = fs::read(receipt).map_err(|e| e.to_string())?;
     if digest != binding || local != format!("myloader-rs v1 {task} {binding}\n").as_bytes() {
         return Err("task, UUID, manifest or schema mismatch".into());
     }
-    let mut counts = BTreeMap::new();
-    for (i, (seq, name, digest, n)) in progress.iter().enumerate() {
-        if *seq != i as u64 + 1
-            || b.chunks.get(i) != Some(&name.as_str())
-            || *digest != b.files[name.as_str()]
-            || *n == 0
-        {
+    let mut committed = BTreeMap::<_, Vec<_>>::new();
+    let mut done = 0;
+    for row in rows {
+        let (seq, name, digest, n) = row?;
+        let Some(&chunk) = b.chunks.get(done) else {
+            return Err("invalid ledger prefix".into());
+        };
+        if seq != done as u64 + 1 || name != chunk || digest != b.files[chunk] || n == 0 {
             return Err("invalid ledger prefix".into());
         }
-        let count = counts
-            .entry(name.split('.').nth(1).unwrap())
-            .or_insert(0u64);
-        *count = count.checked_add(*n).ok_or("invalid ledger count")?;
+        committed
+            .entry(chunk.split('.').nth(1).unwrap())
+            .or_default()
+            .push((done, n));
+        done += 1;
     }
     for (name, db) in plan.schemas() {
-        if let Some(db) = db {
+        if db.is_some() {
             let t = name.split_once('.').unwrap().1.split('-').next().unwrap();
-            if sql(c.query_first::<u64, _>(format!("SELECT COUNT(*) FROM `{db}`.`{t}`")))?
-                != Some(*counts.get(t).unwrap_or(&0))
-            {
-                return Err(format!("target row count mismatch: {t}"));
-            }
+            verify::table(c, b, t, name, &committed.remove(t).unwrap_or_default())?;
         }
     }
-    Ok(progress.len())
+    Ok(done)
 }
 
 pub fn restore(dir: &Path, port: u16, receipt: &Path, resume: bool) -> Result<()> {
