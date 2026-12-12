@@ -152,7 +152,7 @@ a client. The sample creates one table and supplies three rows in two chunks.
 
 ```text
 dry run (offline)
-metadata present (ignored, completeness unverified)
+metadata present (completeness unverified)
 4 SQL files
 database shop-schema-create.sql
 table    shop.items-schema.sql
@@ -186,7 +186,9 @@ Chunk numbers are unsigned decimal u64 values. Leading zeroes are accepted,
 so 01 and 1 for the same table conflict. Tables require matching database
 files and chunks require matching table files. Schema-only dumps are allowed.
 
-For legacy dumps, the optional regular file `metadata` is reported and ignored. Missing chunks,
+For legacy dumps, the optional regular file `metadata` is checked for
+unfinished dumps and unsupported flags. See the [upstream MyDumper test
+and metadata limits](docs/upstream.md). Missing chunks,
 gaps, row counts, SQL syntax, object names inside SQL and dump completeness
 are **not verified**. Check them independently. Unknown entries, including
 partial metadata, symlinks, subdirectories, subchunks,

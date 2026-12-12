@@ -1,0 +1,29 @@
+name: Upstream MyDumper
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n tests/upstream.sh
+          shellcheck tests/upstream.sh
+          cargo build --locked --bin myloader-rs
+      - name: Verify MyDumper 1.0.19-1 and install MySQL client
+        run: |
+          curl -fLsS --retry 3 https://github.com/mydumper/mydumper/releases/download/v1.0.19-1/mydumper_1.0.19-1.noble_amd64.deb -o mydumper.deb
+          echo '067ac512ae2db2a888e8cc9755adfb817976d041f0daee3d480e1f7002dd4fba  mydumper.deb' | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y mysql-client-8.0 expect ./mydumper.deb
+          dpkg-query -W mydumper
+      - name: Compare plain and gzip exports on fresh MySQL 8 servers
+        run: bash tests/upstream.sh
