@@ -1,0 +1,134 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+const MAX_FILES: usize = 100_000;
+
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Step {
+    Database(String),
+    Table(String, String),
+    Data(String, String, u64),
+}
+
+pub struct Plan {
+    files: BTreeMap<Step, String>,
+    metadata: bool,
+}
+
+pub fn identifier(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn parse(name: &str) -> Option<Step> {
+    let base = name.strip_suffix(".sql")?;
+    if let Some(db) = base.strip_suffix("-schema-create") {
+        return identifier(db).then(|| Step::Database(db.into()));
+    }
+    let (db, rest) = base.split_once('.')?;
+    if !identifier(db) {
+        return None;
+    }
+    if let Some(t) = rest.strip_suffix("-schema") {
+        return identifier(t).then(|| Step::Table(db.into(), t.into()));
+    }
+    let (t, n) = rest.split_once('.')?;
+    if !identifier(t) || !n.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(Step::Data(db.into(), t.into(), n.parse().ok()?))
+}
+
+impl Plan {
+    pub fn scan(dir: &Path) -> Result<Self, String> {
+        let mut files = BTreeMap::new();
+        let mut metadata = false;
+        let mut names = BTreeSet::new();
+        for result in fs::read_dir(dir).map_err(|e| format!("cannot scan {dir:?}: {e}"))? {
+            let entry = result.map_err(|e| e.to_string())?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF8 filename")?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                return Err(format!("expected regular file: {name:?}"));
+            }
+            if name == "metadata" {
+                metadata = true;
+                continue;
+            }
+            if files.len() >= MAX_FILES {
+                return Err(format!("more than {MAX_FILES} SQL files"));
+            }
+            let step =
+                parse(&name).ok_or_else(|| format!("unsupported or invalid file: {name:?}"))?;
+            match &step {
+                Step::Database(db)
+                    if matches!(
+                        db.to_ascii_lowercase().as_str(),
+                        "mysql" | "sys" | "information_schema" | "performance_schema"
+                    ) =>
+                {
+                    return Err(format!("reserved database: {db}"))
+                }
+                Step::Database(_) | Step::Table(..) if !names.insert(name.to_ascii_lowercase()) => {
+                    return Err(format!("case collision: {name}"))
+                }
+                _ => {}
+            }
+            let file = fs::File::open(entry.path()).map_err(|e| format!("{name}: {e}"))?;
+            if file.metadata().map_err(|e| e.to_string())?.len() == 0 {
+                return Err(format!("empty SQL file: {name}"));
+            }
+            if let Some(old) = files.insert(step, name.clone()) {
+                return Err(format!("duplicate chunk: {old} and {name}"));
+            }
+        }
+        if files.is_empty() {
+            return Err("no SQL files".into());
+        }
+        for (step, name) in &files {
+            match step {
+                Step::Table(db, _) if !files.contains_key(&Step::Database(db.clone())) => {
+                    return Err(format!("{name} requires {db}-schema-create.sql"))
+                }
+                Step::Data(db, t, _)
+                    if !files.contains_key(&Step::Table(db.clone(), t.clone())) =>
+                {
+                    return Err(format!("{name} requires {db}.{t}-schema.sql"))
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { files, metadata })
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.files.iter().map(|(step, name)| {
+            (
+                name.as_str(),
+                match step {
+                    Step::Database(_) => None,
+                    Step::Table(db, _) | Step::Data(db, ..) => Some(db.as_str()),
+                },
+            )
+        })
+    }
+
+    pub fn describe(&self) {
+        if self.metadata {
+            println!("metadata present (ignored, completeness unverified)");
+        }
+        println!("{} SQL files", self.files.len());
+        for (step, name) in &self.files {
+            let stage = match step {
+                Step::Database(_) => "database",
+                Step::Table(_, _) => "table",
+                Step::Data(..) => "data",
+            };
+            println!("{stage:8} {name}");
+        }
+    }
+}

@@ -1,0 +1,5 @@
+[config]
+quote_character = BACKTICK
+
+[`shop`.`items`]
+rows = 3
