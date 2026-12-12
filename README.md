@@ -48,10 +48,43 @@ the backup. DDL is copied from SHOW CREATE and must be trusted and
 portable to the target.
 
 Supported values are NULL, integer types including unsigned, DECIMAL,
-utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families.
-Text and binary values use hex literals. Other types (including temporal,
-floating point, JSON, BIT and spatial), other text charsets and column
-EXTRA attributes except auto_increment fail the export.
+utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families,
+DATE, DATETIME, TIMESTAMP and TIME. Text and binary values use hex literals.
+Other types (including YEAR, floating point, JSON, BIT and spatial), other
+text charsets and EXTRA attributes outside auto_increment and the automatic
+timestamp clauses below fail the export.
+
+### Moving temporal data between time zones
+
+Use the same native commands and a fresh directory. File names and manifest
+checks are unchanged. Existing dumps remain readable. Re-export failed
+backups from the source. Never remove `dump.partial` or edit SQL headers.
+
+Every snapshot reader sets its session to `+00:00` before starting the
+transaction. Each temporal table's SHOW CREATE and each of its data chunks
+run in UTC on restore, even with separate mysql clients. The table DDL
+also explicitly enables `explicit_defaults_for_timestamp` for that session.
+No server global or host time zone change is needed. TIMESTAMP preserves
+the instant, including constant defaults. Its displayed local date may
+change. DATE and DATETIME preserve calendar fields. TIME preserves signed
+durations, including hours above 23. Fractional precision 0–6, NULL,
+explicit historical values and automatic DEFAULT / ON UPDATE
+CURRENT_TIMESTAMP on TIMESTAMP or DATETIME are supported. Future DATETIME
+defaults follow the application's session clock.
+
+Use valid Gregorian dates in years 1000–9999, MySQL 8 TIMESTAMP instants
+from 1970-01-01 00:00:01 through 2038-01-19 03:14:07 UTC and TIME within
+±838:59:59. Zero or incomplete dates, invalid calendar dates and unsupported
+default expressions abort export, including invalid defaults on empty tables.
+Values already normalized by MySQL before backup cannot be recovered.
+Use the ordinary streaming loader for temporal dumps. Consumers that
+only understand the old one-line session header must reject these tables
+until they can apply UTC in every DDL and data session.
+
+The existing MySQL 8 CI job runs `tests/temporal.sh` via `tests/mysql8.sh`.
+It compares UTC SHOW CREATE, every row, Unix timestamps, microseconds and
+default/update behavior across +09:00 and -07:00 servers in serial and
+parallel range modes.
 
 ### Opt in to parallel table export
 

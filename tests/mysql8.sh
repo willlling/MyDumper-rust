@@ -21,7 +21,7 @@ loader=target/debug/myloader-rs
 start_server() {
     stop_server
     server=$(docker run -d --rm -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_ROOT_HOST=% \
-        -p 127.0.0.1::3306 mysql:8.0)
+        -p 127.0.0.1::3306 mysql:8.0 "$@")
     port=$(docker port "$server" 3306/tcp | sed -n 's/^127\.0\.0\.1://p')
     [[ "$port" =~ ^[0-9]+$ ]]
     client=(mysql --no-defaults --login-path=ci --protocol=TCP -h127.0.0.1 -P"$port" --default-character-set=utf8mb4 -BN)
@@ -38,6 +38,17 @@ expect_failure() {
     if "$@" 2>"$work/error"; then echo "Expected failure" >&2; exit 1; fi
     grep -F "$expected_error" "$work/error"
 }
+
+source tests/temporal.sh
+start_server --default-time-zone=+09:00
+source_server=$server
+temporal_port=$port
+server=
+start_server --default-time-zone=-07:00
+temporal_test "$temporal_port" "$port"
+stop_server
+docker rm -f "$source_server" >/dev/null
+source_server=
 
 dump=$work/plain
 cp -R fixtures/shop "$dump"

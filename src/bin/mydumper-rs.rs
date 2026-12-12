@@ -19,14 +19,26 @@ Reads MYDUMPER_USER and MYDUMPER_PASSWORD from the environment. Trusted loopback
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[path = "mydumper-rs/temporal.rs"]
+mod temporal;
+use temporal::{Temporal, UTC};
+
 // Never forward driver diagnostics (which can include SQL or account details).
 fn source<T>(result: mysql::Result<T>) -> Result<T> {
     result.map_err(|_| "MySQL source operation failed".into())
 }
 
+#[derive(Clone, Copy)]
+enum Column {
+    Numeric,
+    Bytes,
+    Temporal(Temporal),
+}
+
 struct Table {
     list: String,
-    numeric: Vec<bool>,
+    columns: Vec<Column>,
+    temporal: bool,
     integers: Vec<String>,
 }
 
@@ -81,41 +93,65 @@ impl Dump<'_> {
         let (_, ddl): (String, String) =
             source(c.query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`")))?
                 .ok_or("missing table")?;
-        self.schema(&format!(".{t}-schema"), &ddl)?;
-        let columns: Vec<(String, String, Option<String>, String)> = source(c.exec(
-            "SELECT column_name,data_type,character_set_name,extra FROM information_schema.columns
+        type Metadata = (String, String, Option<String>, String, Option<String>);
+        let metadata: Vec<Metadata> = source(c.exec(
+            "SELECT column_name,data_type,character_set_name,extra,
+                    IF(data_type IN ('date','datetime','timestamp','time'),column_default,NULL)
+             FROM information_schema.columns
              WHERE BINARY table_schema=? AND BINARY table_name=? ORDER BY ordinal_position",
             (db, t),
         ))?;
-        if columns.is_empty() {
+        if metadata.is_empty() {
             return Err("missing columns".into());
         }
-        let mut numeric = Vec::new();
+        let mut columns = Vec::new();
+        let mut temporal = false;
         let mut names = Vec::new();
         let mut integers = Vec::new();
-        for (name, kind, charset, extra) in columns {
+        for (name, kind, charset, extra, default) in metadata {
+            if let Some(ty) = Temporal::parse(&kind) {
+                if !identifier(&name) || !ty.metadata(default.as_deref(), &extra) {
+                    return Err(
+                        format!("invalid temporal default or unsupported column in {t}").into(),
+                    );
+                }
+                temporal = true;
+                names.push(format!("`{name}`"));
+                columns.push(Column::Temporal(ty));
+                continue;
+            }
             if !identifier(&name) || !matches!(extra.as_str(), "" | "auto_increment") {
                 return Err(format!("unsupported column in {t}").into());
             }
             names.push(format!("`{name}`"));
-            numeric.push(match kind.as_str() {
+            columns.push(match kind.as_str() {
                 "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
                     integers.push(name);
-                    true
+                    Column::Numeric
                 }
-                "decimal" => true,
-                "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => false,
+                "decimal" => Column::Numeric,
+                "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+                    Column::Bytes
+                }
                 "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
                     if charset.as_deref() == Some("utf8mb4") =>
                 {
-                    false
+                    Column::Bytes
                 }
                 _ => return Err(format!("unsupported type or charset in {t}").into()),
             });
         }
+        // Each schema and data file is sent through a separate mysql session.
+        let ddl = if temporal {
+            format!("{UTC}\nSET SESSION explicit_defaults_for_timestamp=1;\n{ddl}")
+        } else {
+            ddl
+        };
+        self.schema(&format!(".{t}-schema"), &ddl)?;
         Ok(Table {
             list: names.join(","),
-            numeric,
+            columns,
+            temporal,
             integers,
         })
     }
@@ -173,7 +209,7 @@ impl Dump<'_> {
         first: usize,
     ) -> Result<usize> {
         let db = self.db;
-        let Table { list, numeric, .. } = table;
+        let Table { list, columns, .. } = table;
         let insert = format!("INSERT INTO `{t}` ({list}) VALUES (");
         let mut chunk = None;
         let mut count = 0;
@@ -184,15 +220,19 @@ impl Dump<'_> {
             }
             let row = source(row)?;
             if chunk.is_none() {
-                chunk = Some(self.create(&format!(".{t}.{:05}", first + count / self.rows))?);
+                let mut out = self.create(&format!(".{t}.{:05}", first + count / self.rows))?;
+                if table.temporal {
+                    writeln!(out, "{UTC}")?;
+                }
+                chunk = Some(out);
             }
             let out = chunk.as_mut().unwrap();
             write!(out, "{insert}")?;
-            for (i, &number) in numeric.iter().enumerate() {
+            for (i, &column) in columns.iter().enumerate() {
                 if i > 0 {
                     write!(out, ",")?
                 }
-                literal(out, &row[i], number)?;
+                literal(out, &row[i], column)?;
             }
             writeln!(out, ");")?;
             count += 1;
@@ -224,6 +264,7 @@ impl Dump<'_> {
         }
         source(c.query_drop("SET NAMES utf8mb4"))?;
         source(c.query_drop(MODE))?;
+        source(c.query_drop(UTC))?;
         source(c.query_drop("SET SESSION sql_quote_show_create=1"))?;
         source(c.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"))?;
         Ok(())
@@ -416,11 +457,18 @@ fn distribute<C: Send>(
     })
 }
 
-fn literal(out: &mut impl Write, value: &Value, number: bool) -> Result<()> {
-    match value {
-        Value::NULL => write!(out, "NULL")?,
-        Value::Bytes(bytes) if !number => write!(out, "X'{}'", hex::encode(bytes))?,
-        Value::Bytes(bytes)
+fn literal(out: &mut impl Write, value: &Value, column: Column) -> Result<()> {
+    match (column, value) {
+        (_, Value::NULL) => write!(out, "NULL")?,
+        (Column::Temporal(ty), Value::Bytes(bytes)) => {
+            let text = std::str::from_utf8(bytes)?;
+            if !ty.valid(text) {
+                return Err("invalid temporal value".into());
+            }
+            write!(out, "'{text}'")?;
+        }
+        (Column::Bytes, Value::Bytes(bytes)) => write!(out, "X'{}'", hex::encode(bytes))?,
+        (Column::Numeric, Value::Bytes(bytes))
             if !bytes.is_empty()
                 && bytes
                     .iter()
