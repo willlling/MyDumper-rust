@@ -221,6 +221,86 @@ for table in a b; do [[ -f $parallel_dir/versions.$table.00007.native.sql ]]; do
 [[ ! -f $parallel_dir/versions.empty_table.00000.native.sql ]]
 "$loader" "$parallel_dir" --dry-run
 
+# Reuse the synthetic source. Change both halves of a and two other
+# tables atomically. Enlarge a so each streaming query exceeds TCP buffers.
+sql "UPDATE versions.a SET payload=REPEAT(payload,4), rev=0;
+     UPDATE versions.b SET rev=0;
+     UPDATE versions.z SET rev=0;
+     CREATE TABLE versions.signed_keys (k BIGINT PRIMARY KEY,v INT) ENGINE=InnoDB;
+     INSERT INTO versions.signed_keys VALUES (-9223372036854775808,1),(-1,2),(0,3),(9223372036854775807,4);
+     CREATE TABLE versions.sparse (k BIGINT UNSIGNED PRIMARY KEY,v INT) ENGINE=InnoDB;
+     INSERT INTO versions.sparse VALUES (0,1),(1,2),(18446744073709551615,3);
+     CREATE TABLE versions.unkeyed (k INT,v INT) ENGINE=InnoDB;
+     INSERT INTO versions.unkeyed VALUES (1,2),(1,2),(3,4);
+     CREATE TABLE versions.pair (k INT,v INT,PRIMARY KEY(k,v)) ENGINE=InnoDB;
+     INSERT INTO versions.pair VALUES (1,2),(1,3),(5,6);
+     CREATE TABLE versions.words (k VARCHAR(8) PRIMARY KEY,v INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+     INSERT INTO versions.words VALUES ('abc',1),('xyz',2);"
+edge_rows() {
+    for t in signed_keys sparse unkeyed pair words; do
+        echo "$t"
+        sql "SELECT * FROM versions.$t ORDER BY k,v"
+    done
+}
+edge_rows >"$work/edges"
+advance="START TRANSACTION;
+    UPDATE versions.a SET rev=rev+1 WHERE id IN (1,4096,4097,8192);
+    UPDATE versions.b SET rev=rev+1 WHERE id=1;
+    UPDATE versions.z SET rev=rev+1 WHERE id=1;
+    COMMIT;"
+range_dump() {
+    MYDUMPER_USER=reader MYDUMPER_PASSWORD='' target/debug/mydumper-rs "$1" \
+        --database versions --port "$port" --rows-per-file 1024 --threads 2 \
+        --allow-global-read-lock --split-primary-key
+}
+observe_ranges() {
+    local until_time=$((SECONDS+20))
+    local prefix='SELECT `id`,`rev`,`payload` FROM `versions`.`a` WHERE `id` BETWEEN'
+    while (( SECONDS < until_time )); do
+        scans=$(sql "SELECT PROCESSLIST_ID,PROCESSLIST_INFO FROM performance_schema.threads
+            WHERE PROCESSLIST_USER='reader' AND PROCESSLIST_COMMAND='Query'
+            AND PROCESSLIST_INFO IN ('$prefix 1 AND 4096 ORDER BY \`id\`',
+                                     '$prefix 4097 AND 8192 ORDER BY \`id\`')")
+        if [[ $(cut -f1 <<<"$scans" | sort -u | wc -l) == 2 &&
+              $(cut -f2 <<<"$scans" | sort -u | wc -l) == 2 ]]; then
+            printf 'Concurrent scans of versions.a\n%s\n' "$scans"
+            return
+        fi
+        kill -0 "$export_pid"
+    done
+    return 1
+}
+range_dump "$work/range-killed" 2>"$work/range-killed.log" &
+export_pid=$!
+observe_ranges
+sql "KILL CONNECTION ${scans%%$'\t'*}"
+if wait "$export_pid"; then echo "Lost range reader accepted"; exit 1; fi
+grep 'error:' "$work/range-killed.log"
+check_abort "$work/range-killed"
+
+ranges=$work/ranges
+range_before=$(revision)
+while [[ ! -e $work/range-stop ]]; do sql "$advance"; done &
+writer=$!
+until (( $(revision) > range_before )); do kill -0 "$writer"; done
+range_dump "$ranges" >"$work/range-progress" &
+export_pid=$!
+observe_ranges
+range_during=$(revision)
+while (( $(revision) <= range_during )); do kill -0 "$writer"; kill -0 "$export_pid"; done
+[[ -f $ranges/dump.partial ]]
+echo "Range writer advanced from $range_during to $(revision) before completion"
+wait "$export_pid"
+touch "$work/range-stop"
+wait "$writer"
+cat "$work/range-progress"
+for n in 00000 00001 00002 00003 100000 100001 100002 100003; do
+    [[ -f $ranges/versions.a.$n.native.sql ]]
+done
+for t in unkeyed pair words; do [[ ! -f $ranges/versions.$t.100000.native.sql ]]; done
+[[ ! -f $ranges/versions.empty_table.00000.native.sql ]]
+"$loader" "$ranges" --dry-run
+
 # Keep both containers alive on distinct randomly published ports.
 source_server=$server
 server=
@@ -243,6 +323,30 @@ for table in a b z; do
 done
 [[ $(sql 'SELECT COUNT(*) FROM versions.empty_table') == 0 ]]
 echo "Empty table verified"
+start_server
+expected_error=dump.partial
+expect_failure "$loader" "$work/range-killed" "${execute[@]}"
+[[ $(sql "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='versions'") == 0 ]]
+"$loader" "$ranges" "${execute[@]}" --threads 2
+range_rev=$(revision)
+(( range_rev > range_before && range_rev <= range_during ))
+for table in a b z; do
+    total=8192
+    copies=1024
+    keys=1
+    if [[ $table == a ]]; then copies=4096; keys=1,4096,4097,8192; fi
+    if [[ $table == z ]]; then total=1; fi
+    valid=$(sql "SELECT COUNT(*), SUM(id BETWEEN 1 AND $total
+         AND rev=IF(id IN ($keys),$range_rev,0)
+         AND payload=REPEAT(UNHEX(LPAD(HEX(id),4,'0')),$copies))
+         FROM versions.$table")
+    [[ $valid == "$total"$'\t'"$total" ]]
+    echo "Range restore versions.$table: $total IDs and payloads verified at revision $range_rev"
+done
+[[ $(sql 'SELECT COUNT(*) FROM versions.empty_table') == 0 ]]
+edge_rows >"$work/restored-edges"
+diff -u "$work/edges" "$work/restored-edges"
+echo "Empty table, signed and unsigned extremes, sparse keys and three fallback tables verified"
 start_server
 for fault in missing truncated changed partial; do
     bad=$work/$fault

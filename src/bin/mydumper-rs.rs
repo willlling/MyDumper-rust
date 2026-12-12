@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB --port PORT --rows-per-file N [--threads 2..16 --allow-global-read-lock]
+const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB --port PORT --rows-per-file N [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
 Reads MYDUMPER_USER and MYDUMPER_PASSWORD from the environment. Trusted loopback MySQL 8 only.";
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -22,6 +22,32 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 // Never forward driver diagnostics (which can include SQL or account details).
 fn source<T>(result: mysql::Result<T>) -> Result<T> {
     result.map_err(|_| "MySQL source operation failed".into())
+}
+
+struct Table {
+    list: String,
+    numeric: Vec<bool>,
+    integers: Vec<String>,
+}
+
+#[derive(Debug, PartialEq)]
+struct KeyRange {
+    low: i128,
+    high: i128,
+}
+
+// Inputs are MySQL integers and the validated reader count (2..=16).
+// Even a full BIGINT UNSIGNED domain and its exclusive end fit in i128.
+fn ranges(min: i128, max: i128, readers: usize) -> Vec<KeyRange> {
+    let width = max - min + 1;
+    let parts = width.min(readers as i128);
+    let boundary = |i| min + width * i / parts;
+    (0..parts)
+        .map(|i| KeyRange {
+            low: boundary(i),
+            high: boundary(i + 1) - 1,
+        })
+        .collect()
 }
 
 struct Dump<'a> {
@@ -50,7 +76,7 @@ impl Dump<'_> {
         finish(out)
     }
 
-    fn table(&self, c: &mut Conn, t: &str) -> Result<usize> {
+    fn describe(&self, c: &mut Conn, t: &str) -> Result<Table> {
         let db = self.db;
         let (_, ddl): (String, String) =
             source(c.query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`")))?
@@ -66,13 +92,18 @@ impl Dump<'_> {
         }
         let mut numeric = Vec::new();
         let mut names = Vec::new();
+        let mut integers = Vec::new();
         for (name, kind, charset, extra) in columns {
             if !identifier(&name) || !matches!(extra.as_str(), "" | "auto_increment") {
                 return Err(format!("unsupported column in {t}").into());
             }
             names.push(format!("`{name}`"));
             numeric.push(match kind.as_str() {
-                "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "decimal" => true,
+                "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
+                    integers.push(name);
+                    true
+                }
+                "decimal" => true,
                 "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => false,
                 "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
                     if charset.as_deref() == Some("utf8mb4") =>
@@ -82,18 +113,78 @@ impl Dump<'_> {
                 _ => return Err(format!("unsupported type or charset in {t}").into()),
             });
         }
-        let list = names.join(",");
+        Ok(Table {
+            list: names.join(","),
+            numeric,
+            integers,
+        })
+    }
+
+    fn table(&self, c: &mut Conn, t: &str) -> Result<usize> {
+        let table = self.describe(c, t)?;
+        self.stream(c, t, &table, "", 0)
+    }
+
+    fn split_table(&self, readers: &mut [Conn], t: &str) -> Result<usize> {
+        let db = self.db;
+        let c = &mut readers[0];
+        let table = self.describe(c, t)?;
+        let keys: Vec<String> = source(c.exec(
+            "SELECT column_name FROM information_schema.key_column_usage
+             WHERE BINARY table_schema=? AND BINARY table_name=? AND constraint_name='PRIMARY'
+             LIMIT 2",
+            (db, t),
+        ))?;
+        let key = match keys.as_slice() {
+            [key] if table.integers.contains(key) => key,
+            _ => return self.stream(c, t, &table, "", 0),
+        };
+        // Text protocol preserves both signed and unsigned endpoints.
+        let bounds: (Option<String>, Option<String>) = source(c.query_first(format!(
+            "SELECT MIN(`{key}`),MAX(`{key}`) FROM `{db}`.`{t}`"
+        )))?
+        .ok_or("missing key bounds")?;
+        let (min, max) = match bounds {
+            (None, None) => return Ok(0),
+            (Some(a), Some(b)) => (a.parse::<i128>()?, b.parse::<i128>()?),
+            _ => return Err("incomplete key bounds".into()),
+        };
+        let parts = ranges(min, max, readers.len());
+        let counts = distribute(
+            &mut readers[..parts.len()],
+            parts.len(),
+            &self.cancelled,
+            |reader, i| {
+                let KeyRange { low, high } = parts[i];
+                let suffix = format!(" WHERE `{key}` BETWEEN {low} AND {high} ORDER BY `{key}`");
+                // No successful range can consume MAX_FILES data files.
+                self.stream(reader, t, &table, &suffix, i * MAX_FILES)
+            },
+        )?;
+        Ok(counts.into_iter().sum())
+    }
+
+    fn stream(
+        &self,
+        c: &mut Conn,
+        t: &str,
+        table: &Table,
+        suffix: &str,
+        first: usize,
+    ) -> Result<usize> {
+        let db = self.db;
+        let Table { list, numeric, .. } = table;
         let insert = format!("INSERT INTO `{t}` ({list}) VALUES (");
         let mut chunk = None;
         let mut count = 0;
         // Text protocol returns exact decimal/integer bytes, including unsigned BIGINT.
-        for row in source(c.query_iter(format!("SELECT {list} FROM `{db}`.`{t}`")))? {
+        for row in source(c.query_iter(format!("SELECT {list} FROM `{db}`.`{t}`{suffix}")))? {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err("parallel export cancelled".into());
             }
             let row = source(row)?;
             if chunk.is_none() {
-                chunk = Some(self.create(&format!(".{t}.{:05}", count / self.rows))?);
+                chunk = Some(self.create(&format!(".{t}.{:05}", first + count / self.rows))?);
             }
             let out = chunk.as_mut().unwrap();
             write!(out, "{insert}")?;
@@ -170,7 +261,7 @@ impl Dump<'_> {
         Ok(names)
     }
 
-    fn export(&self, opts: OptsBuilder, threads: usize) -> Result<()> {
+    fn export(&self, opts: OptsBuilder, threads: usize, split: bool) -> Result<()> {
         let mut readers = Vec::new();
         for _ in 0..threads {
             let mut reader = source(Conn::new(opts.clone()))?;
@@ -183,7 +274,12 @@ impl Dump<'_> {
             synchronize(opts, &mut readers)?;
         }
         let tables = self.catalog(&mut readers[0])?;
-        let counts = if threads == 1 {
+        let counts = if split {
+            tables
+                .iter()
+                .map(|t| self.split_table(&mut readers, t))
+                .collect::<Result<Vec<_>>>()?
+        } else if threads == 1 {
             tables
                 .iter()
                 .map(|t| self.table(&mut readers[0], t))
@@ -208,14 +304,20 @@ impl Dump<'_> {
 const SNAPSHOT: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
 const LOCK_BUDGET: Duration = Duration::from_secs(5);
 
-fn parallelism(extra: &[String]) -> Result<usize> {
+fn parallelism(extra: &[String]) -> Result<(usize, bool)> {
     match extra {
-        [] => Ok(1),
-        [flag, n, consent] if flag == "--threads" && consent == "--allow-global-read-lock" => n
-            .parse()
-            .ok()
-            .filter(|n| (2..=16).contains(n))
-            .ok_or(HELP.into()),
+        [] => Ok((1, false)),
+        [flag, n, consent, rest @ ..]
+            if flag == "--threads"
+                && consent == "--allow-global-read-lock"
+                && (rest.is_empty() || matches!(rest, [mode] if mode == "--split-primary-key")) =>
+        {
+            n.parse()
+                .ok()
+                .filter(|n| (2..=16).contains(n))
+                .map(|n| (n, !rest.is_empty()))
+                .ok_or(HELP.into())
+        }
         _ => Err(HELP.into()),
     }
 }
@@ -363,7 +465,7 @@ fn run(args: &[String]) -> Result<()> {
         .ok()
         .filter(|&n| n > 0)
         .ok_or("invalid rows per file")?;
-    let threads = parallelism(extra)?;
+    let (threads, split) = parallelism(extra)?;
     let dir = Path::new(dir);
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -392,7 +494,7 @@ fn run(args: &[String]) -> Result<()> {
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
     }
-    .export(opts, threads)
+    .export(opts, threads, split)
 }
 
 fn main() -> ExitCode {
@@ -411,18 +513,50 @@ mod tests {
 
     #[test]
     fn lock_requires_explicit_bounded_parallelism() {
-        assert_eq!(parallelism(&[]).unwrap(), 1);
+        assert_eq!(parallelism(&[]).unwrap(), (1, false));
         let parse =
             |s: &str| parallelism(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
         for args in [
             "--threads 2",
+            "--split-primary-key",
+            "--threads 2 --split-primary-key",
+            "--threads 2 --allow-global-read-lock --split-primary-key --split-primary-key",
             "--allow-global-read-lock",
             "--threads 1 --allow-global-read-lock",
             "--threads 17 --allow-global-read-lock",
         ] {
             assert!(parse(args).is_err());
         }
-        assert_eq!(parse("--threads 16 --allow-global-read-lock").unwrap(), 16);
+        assert_eq!(
+            parse("--threads 16 --allow-global-read-lock").unwrap(),
+            (16, false)
+        );
+        assert_eq!(
+            parse("--threads 2 --allow-global-read-lock --split-primary-key").unwrap(),
+            (2, true)
+        );
+    }
+
+    #[test]
+    fn integer_ranges_are_bounded_and_adjacent() {
+        for (low, high) in [
+            (i64::MIN as i128, i64::MAX as i128),
+            (0, u64::MAX as i128),
+            (u64::MAX as i128, u64::MAX as i128),
+            (-7, -1),
+            (-1, 1),
+            (0, 0),
+            (2, 36),
+        ] {
+            for n in 2..=16 {
+                let parts = ranges(low, high, n);
+                assert_eq!(parts.len() as i128, (high - low + 1).min(n as i128));
+                assert_eq!(parts.first().unwrap().low, low);
+                assert_eq!(parts.last().unwrap().high, high);
+                assert!(parts.iter().all(|p| p.low <= p.high));
+                assert!(parts.windows(2).all(|w| w[0].high + 1 == w[1].low));
+            }
+        }
     }
 
     #[test]
