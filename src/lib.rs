@@ -205,6 +205,10 @@ impl Plan {
             .collect()
     }
 
+    pub fn is_native(&self) -> bool {
+        self.native
+    }
+
     pub fn describe(&self) {
         if self.native {
             println!("native v1 manifest and SHA-256 verified");
