@@ -25,7 +25,7 @@ cargo run --locked -- backup --dry-run
 cargo run --locked -- backup --execute --port 3307 --login-path restore_demo --threads 2
 ```
 
-Use the option order shown and a positive row limit. The Rust mysql driver
+Use the option order shown and a positive row limit. By default the Rust mysql driver
 uses one connection, one read-only REPEATABLE READ transaction with
 WITH CONSISTENT SNAPSHOT, and one streaming SELECT per table. InnoDB row
 reads share a snapshot across concurrent DML. Freeze DDL and grant changes
@@ -52,6 +52,46 @@ utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families.
 Text and binary values use hex literals. Other types (including temporal,
 floating point, JSON, BIT and spatial), other text charsets and column
 EXTRA attributes except auto_increment fail the export.
+
+### Opt in to parallel table export
+
+With the same environment as above, use a new directory and append **both**
+options in this order. The reader count must be 2–16.
+
+```sh
+cargo run --locked --bin mydumper-rs -- parallel-backup --database shop --port 3306 --rows-per-file 10000 --threads 4 --allow-global-read-lock
+```
+
+Only use this on a standalone MySQL 8 instance where you can pause writes
+**across all databases**. The account also needs RELOAD or the applicable
+FLUSH_TABLES privilege for [FLUSH TABLES WITH READ LOCK](https://dev.mysql.com/doc/refman/8.0/en/flush.html).
+Long statements can delay acquisition and writes can queue even while it
+waits. Keep DDL and grant changes frozen from before startup through exit.
+The lock covers row snapshot creation only, so the same metadata and
+AUTO_INCREMENT limitations apply. Never route connections through a proxy
+or across replicas.
+
+1. Open N dedicated readers and configure REPEATABLE READ. Open a lock
+   owner and a watchdog with the same credentials (N+2 connections peak).
+2. Acquire the global read lock. While commits are blocked, start a
+   read-only WITH CONSISTENT SNAPSHOT transaction on every reader.
+   Require all replies and a successful UNLOCK TABLES on the original
+   session. Close both control sessions before discovery or file output.
+3. Assign whole tables to readers, streaming one row at a time per reader.
+   Memory for rows and buffers scales with N. Print counts in binary table
+   name order and seal the same native inventory only after all readers
+   finish and commit. Long snapshots can retain InnoDB undo history.
+
+The lock session sets a 3 s metadata lock wait timeout and 6 s idle
+timeout. A shared 5 s deadline covers acquisition through unlock. On
+failure or expiry the watchdog requests termination of the lock session
+using the account's right to kill its own connections. Control sockets
+have 5 s timeouts and parallel readers have 30 s connect and I/O timeouts
+per operation. These are cancellation bounds, not a hard guarantee of
+server cleanup time if MySQL or the host stalls. Check server sessions
+before retrying. There is no reconnect or fallback. On error workers
+stop taking tables, in-flight streams may drain, and uncommitted
+transactions roll back on disconnect. Discard any partial directory.
 
 ### Native integrity checks
 
@@ -211,3 +251,11 @@ a second empty MySQL 8 container. It compares SHOW CREATE and all rows
 for four tables including an empty table, exact decimals, unsigned BIGINT
 and binary values. It also checks that missing, changed, truncated and
 unfinished dumps leave the target schema absent.
+
+The parallel test uses a synthetic writer advancing three tables in one
+transaction. It observes two simultaneous SELECTs via Performance Schema,
+checks that a later commit precedes dump completion, then verifies the
+shared revision, every key and binary payload, multiple chunks and an
+empty table on a separate empty server. It also denies lock privileges,
+blocks lock acquisition and kills a streaming reader in separate runs,
+checking session cleanup, write progress and rejection of partial output.

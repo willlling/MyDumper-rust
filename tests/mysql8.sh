@@ -115,9 +115,134 @@ expected_error='unsupported table'
 expect_failure export_native "$work/partial"
 [[ -f $work/partial/dump.partial && ! -f $work/partial/mydumper-rs.manifest ]]
 
+# A separate synthetic database, with the two first tables large enough for
+# the server to backpressure both streaming SELECTs. Only row 1 changes.
+echo "Testing synchronized parallel export"
+sql "CREATE DATABASE versions;
+     CREATE TABLE versions.a (id INT PRIMARY KEY, rev INT NOT NULL, payload BLOB NOT NULL) ENGINE=InnoDB;
+     SET SESSION cte_max_recursion_depth=10000;
+     INSERT INTO versions.a WITH RECURSIVE seq(n) AS
+       (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<8192)
+       SELECT n,0,REPEAT(UNHEX(LPAD(HEX(n),4,'0')),1024) FROM seq;
+     CREATE TABLE versions.b LIKE versions.a;
+     INSERT INTO versions.b SELECT * FROM versions.a;
+     CREATE TABLE versions.empty_table LIKE versions.a;
+     CREATE TABLE versions.z LIKE versions.a;
+     INSERT INTO versions.z SELECT * FROM versions.a WHERE id=1;
+     CREATE USER 'reader'@'%';
+     GRANT SELECT, TRIGGER, EVENT ON *.* TO 'reader'@'%';"
+parallel_dump() {
+    MYDUMPER_USER=reader MYDUMPER_PASSWORD='' target/debug/mydumper-rs "$1" \
+        --database versions --port "$port" --rows-per-file 1024 --threads 2 --allow-global-read-lock
+}
+advance="START TRANSACTION;
+    UPDATE versions.a SET rev=rev+1 WHERE id=1;
+    UPDATE versions.b SET rev=rev+1 WHERE id=1;
+    UPDATE versions.z SET rev=rev+1 WHERE id=1;
+    COMMIT;"
+revision() { sql 'SELECT rev FROM versions.z'; }
+check_abort() {
+    [[ -f $1/dump.partial && ! -e $1/mydumper-rs.manifest ]]
+    expected_error=dump.partial
+    expect_failure "$loader" "$1" --dry-run
+    timeout 8 "${client[@]}" -e "$advance"
+    [[ $(sql "SELECT COUNT(*) FROM performance_schema.threads WHERE PROCESSLIST_USER='reader'") == 0 ]]
+    echo "Aborted export rejected, no reader sessions, write committed at revision $(revision)"
+}
+expected_error='MySQL source operation failed'
+expect_failure parallel_dump "$work/denied"
+check_abort "$work/denied"
+sql "GRANT RELOAD ON *.* TO 'reader'@'%'"
+
+# Force FTWRL to wait for a table in use. Observe the blocker before
+# launching the exporter and require it to fail while the query is active.
+sql 'SELECT SLEEP(60) FROM versions.z' >/dev/null 2>&1 &
+blocker=$!
+deadline=$((SECONDS+10))
+while :; do
+    blocking_id=$(sql "SELECT PROCESSLIST_ID FROM performance_schema.threads
+        WHERE PROCESSLIST_INFO='SELECT SLEEP(60) FROM versions.z' AND PROCESSLIST_STATE='User sleep'")
+    if [[ $blocking_id =~ ^[0-9]+$ ]]; then break; fi
+    (( SECONDS < deadline ))
+done
+started=$SECONDS
+expected_error='error:'
+expect_failure parallel_dump "$work/timeout"
+elapsed=$((SECONDS-started))
+(( elapsed >= 2 && elapsed <= 12 ))
+echo "Lock wait aborted after $elapsed seconds"
+sql "KILL CONNECTION $blocking_id"
+wait "$blocker" || true
+check_abort "$work/timeout"
+
+# Observe distinct active reader sessions, not just concurrent TCP connections.
+observe_scans() {
+    local until_time=$((SECONDS+20))
+    while (( SECONDS < until_time )); do
+        scans=$(sql "SELECT PROCESSLIST_ID FROM performance_schema.threads
+            WHERE PROCESSLIST_USER='reader' AND PROCESSLIST_COMMAND='Query'
+            AND PROCESSLIST_INFO LIKE 'SELECT \`id\`,\`rev\`,\`payload\` FROM \`versions\`.%'")
+        if [[ $(printf '%s\n' "$scans" | wc -w) == 2 ]]; then
+            echo "Concurrent table scans on connection IDs $scans"
+            return
+        fi
+        kill -0 "$export_pid"
+    done
+    return 1
+}
+
+parallel_dump "$work/killed" 2>"$work/killed.log" &
+export_pid=$!
+observe_scans
+sql "KILL CONNECTION ${scans%%$'\n'*}"
+if wait "$export_pid"; then echo "Lost reader accepted"; exit 1; fi
+grep 'error:' "$work/killed.log"
+check_abort "$work/killed"
+
+parallel_dir=$work/consistent
+before=$(revision)
+while [[ ! -e $work/stop ]]; do sql "$advance"; done &
+writer=$!
+until (( $(revision) > before )); do kill -0 "$writer"; done
+parallel_dump "$parallel_dir" >"$work/progress" &
+export_pid=$!
+observe_scans
+during=$(revision)
+while (( $(revision) <= during )); do kill -0 "$writer"; kill -0 "$export_pid"; done
+after=$(revision)
+[[ -f $parallel_dir/dump.partial ]]
+echo "Writer advanced from $during to $after while dump was incomplete"
+wait "$export_pid"
+touch "$work/stop"
+wait "$writer"
+cat "$work/progress"
+diff -u <(printf '%s\n' 'a: 8192 rows' 'b: 8192 rows' 'empty_table: 0 rows' 'z: 1 rows') "$work/progress"
+for table in a b; do [[ -f $parallel_dir/versions.$table.00007.native.sql ]]; done
+[[ ! -f $parallel_dir/versions.empty_table.00000.native.sql ]]
+"$loader" "$parallel_dir" --dry-run
+
 # Keep both containers alive on distinct randomly published ports.
 source_server=$server
 server=
+start_server
+expected_error=dump.partial
+expect_failure "$loader" "$work/killed" "${execute[@]}"
+[[ $(sql "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='versions'") == 0 ]]
+"$loader" "$parallel_dir" "${execute[@]}" --threads 2
+restored=$(revision)
+(( restored > before && restored <= during ))
+for table in a b z; do
+    total=8192
+    if [[ $table == z ]]; then total=1; fi
+    valid=$(sql "SELECT COUNT(*), SUM(id BETWEEN 1 AND $total
+         AND rev=IF(id=1,$restored,0)
+         AND payload=REPEAT(UNHEX(LPAD(HEX(id),4,'0')),1024))
+         FROM versions.$table")
+    [[ $valid == "$total"$'\t'"$total" ]]
+    echo "versions.$table: all $total IDs, revisions and payloads verified at revision $restored"
+done
+[[ $(sql 'SELECT COUNT(*) FROM versions.empty_table') == 0 ]]
+echo "Empty table verified"
 start_server
 for fault in missing truncated changed partial; do
     bad=$work/$fault
