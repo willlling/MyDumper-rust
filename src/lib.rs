@@ -189,6 +189,9 @@ impl Plan {
         if files.is_empty() {
             return Err("no SQL files".into());
         }
+        if metadata && !native {
+            check_metadata(&dir.join("metadata")).map_err(|e| format!("metadata: {e}"))?;
+        }
         for (step, name) in &files {
             match step {
                 Step::Table(db, _) if !files.contains_key(&Step::Database(db.clone())) => {
@@ -250,7 +253,7 @@ impl Plan {
         if self.native {
             println!("native v1 manifest and SHA-256 verified");
         } else if self.metadata {
-            println!("metadata present (ignored, completeness unverified)");
+            println!("metadata present (completeness unverified)");
         }
         println!("{} SQL files", self.files.len());
         for (step, name) in &self.files {
@@ -262,4 +265,48 @@ impl Plan {
             println!("{stage:8} {name}");
         }
     }
+}
+
+// Legacy metadata isn't a manifest. Check explicit signals without treating
+// optional row counts, GTIDs or filenames as instructions for the restore.
+fn check_metadata(path: &Path) -> io::Result<()> {
+    use io::{BufRead, BufReader};
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    if reader.fill_buf()?.is_empty() {
+        return Err(io::Error::other("empty metadata"));
+    }
+    let mut started = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        const LIMIT: u64 = 1024 * 1024;
+        let size = reader.by_ref().take(LIMIT).read_line(&mut line)?;
+        if size == 0 {
+            break;
+        }
+        if size as u64 == LIMIT {
+            return Err(io::Error::other("metadata line too long"));
+        }
+        let text = line.trim().trim_start_matches('#').trim_start();
+        if text.starts_with("Started dump at:") {
+            started = true;
+        } else if text
+            .strip_prefix("Finished dump at:")
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            started = false;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if matches!(key.trim(), "is_view" | "is_sequence") && value.trim() != "0" {
+                return Err(io::Error::other("unsupported view or sequence"));
+            }
+            if key.trim() == "local-infile" && value.trim() != "0" {
+                return Err(io::Error::other("unsupported LOAD DATA"));
+            }
+        }
+    }
+    if started {
+        return Err(io::Error::other("unfinished dump"));
+    }
+    Ok(())
 }
