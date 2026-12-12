@@ -299,3 +299,79 @@ fn invalid_threads_never_connect() {
     }
     assert!(!s.0.join("log").exists());
 }
+
+#[test]
+fn native_inventory_checked_before_client_start() {
+    let s = Sandbox::new();
+    let dir = s.0.join("dump");
+    let names = [
+        "a-schema-create.native.sql",
+        "a.t-schema.native.sql",
+        "a.t.0.native.sql",
+    ];
+    s.add(&names);
+    s.add(&["dump.partial"]);
+    myloader_rs::Plan::seal(&dir, 3).unwrap();
+    assert!(s.dry().status.success());
+    let reject = || {
+        let out = s
+            .cli()
+            .arg(&dir)
+            .args(["--execute", "--port", "3307", "--login-path", "demo"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!s.0.join("log").exists());
+    };
+    let chunk = dir.join(names[2]);
+    fs::write(&chunk, "SELECT 2;").unwrap();
+    reject();
+    fs::write(&chunk, "S").unwrap();
+    reject();
+    fs::remove_file(&chunk).unwrap();
+    reject();
+    s.add(&[names[2], "a.t.1.native.sql"]);
+    reject();
+    fs::remove_file(dir.join("a.t.1.native.sql")).unwrap();
+    let manifest = dir.join("mydumper-rs.manifest");
+    let original = fs::read_to_string(&manifest).unwrap();
+    for bad in [
+        original.replace(names[2], "../other"),
+        original.replace("v1", "v2"),
+        original.replace("complete 3", ""),
+    ] {
+        fs::write(&manifest, bad).unwrap();
+        reject();
+    }
+    fs::remove_file(&manifest).unwrap();
+    reject();
+    fs::write(&manifest, original).unwrap();
+    s.add(&["dump.partial"]);
+    reject();
+}
+
+#[test]
+fn native_export_rejects_unsafe_names_and_existing_directories_offline() {
+    let s = Sandbox::new();
+    let run = |name: &str, db: &str| {
+        Command::new(env!("CARGO_BIN_EXE_mydumper-rs"))
+            .env_clear()
+            .arg(s.0.join(name))
+            .args(["--database", db, "--port", "3307", "--rows-per-file", "10"])
+            .output()
+            .unwrap()
+    };
+    for db in ["../x", "a`b", "sys", "MySQL", ""] {
+        assert!(!run("new", db).status.success());
+        assert!(!s.0.join("new").exists());
+    }
+    s.add(&["existing"]);
+    assert!(!run("dump", "shop").status.success());
+    assert_eq!(fs::read_dir(s.0.join("dump")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(s.0.join("dump/existing")).unwrap(),
+        "SELECT 1;"
+    );
+    assert!(!run("new", "shop").status.success());
+    assert!(s.0.join("new/dump.partial").exists());
+}

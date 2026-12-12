@@ -6,6 +6,72 @@ from the [MyDumper project's Restore Stages documentation](https://mydumper.gith
 This is an unofficial implementation. It does not rewrite DDL or emulate all
 MyLoader stages.
 
+## Export one database with mydumper-rs
+
+Use a trusted, isolated MySQL 8 source on loopback TCP (no TLS) and a new
+output directory under a private, writable parent. Supply MYDUMPER_USER
+and MYDUMPER_PASSWORD through the environment, e.g. in Bash with tracing
+disabled. The example assumes a disposable source on port 3306.
+
+```bash
+set +x
+read -r -p 'Source user: ' MYDUMPER_USER
+read -rs -p 'Source password: ' MYDUMPER_PASSWORD
+export MYDUMPER_USER MYDUMPER_PASSWORD
+cargo run --locked --bin mydumper-rs -- backup --database shop --port 3306 --rows-per-file 10000
+unset MYDUMPER_USER MYDUMPER_PASSWORD
+cargo run --locked -- backup --dry-run
+# Only after preparing the empty, separate target described below
+cargo run --locked -- backup --execute --port 3307 --login-path restore_demo --threads 2
+```
+
+Use the option order shown and a positive row limit. The Rust mysql driver
+uses one connection, one read-only REPEATABLE READ transaction with
+WITH CONSISTENT SNAPSHOT, and one streaming SELECT per table. InnoDB row
+reads share a snapshot across concurrent DML. Freeze DDL and grant changes
+throughout. SHOW CREATE, object discovery and AUTO_INCREMENT counters are
+outside the row snapshot. For matching counters, pause writers too.
+Memory scales with the largest row (including hex expansion), schema
+metadata and file count. Each row becomes one INSERT. Keep statements
+under client/server packet limits. Chunks replay in source scan order,
+which can vary between runs. Empty tables have only DDL.
+
+This first version requires direct global SELECT, TRIGGER and EVENT grants
+for metadata visibility. Use an isolated test account with no partial
+revokes or object filtering. These are broad privileges. Use matching
+server versions, case-sensitive schema names and ordinary standalone
+InnoDB tables with the ASCII name rules below for databases, tables and
+columns. Views, triggers, events, stored routines, foreign keys, other
+engines and generated or invisible columns are rejected. Server accounts,
+grants, external tablespaces and other server configuration are outside
+the backup. DDL is copied from SHOW CREATE and must be trusted and
+portable to the target.
+
+Supported values are NULL, integer types including unsigned, DECIMAL,
+utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families.
+Text and binary values use hex literals. Other types (including temporal,
+floating point, JSON, BIT and spatial), other text charsets and column
+EXTRA attributes except auto_increment fail the export.
+
+### Native integrity checks
+
+Each SQL filename below ends in `.native.sql` instead of `.sql` for
+native dumps. The exporter exclusively creates the directory and files.
+Keep failed output for inspection only and retry with a new path.
+`dump.partial` remains until the last step. After commit, the exporter
+reads back the files and writes `mydumper-rs.manifest` with a version 1
+header, SHA-256, byte length and filename per SQL file in plan order,
+then a completion record with the count. Dry run and execution both
+rebuild and compare this inventory before starting any client. Missing
+manifests, unexpected entries, mixed formats, incomplete output and
+mismatches are rejected.
+
+Checksums detect accidental damage. They cannot authenticate rewritten
+files and manifests, detect removal of all native markers followed by
+renaming to legacy filenames, or protect against concurrent changes.
+Keep the directory private and immutable through restore. Legacy
+MyDumper directories have no verifiable inventory.
+
 ## Inspect a dump offline
 
 Use stable Rust, Cargo and a C toolchain for the zstd dependency.
@@ -42,7 +108,7 @@ nonempty, regular SQL files. Entries are processed in the following order.
 
 Any SQL filename can also end in `.sql.gz` or `.sql.zst` in place of
 `.sql`. Mixed formats are allowed. Compression does not distinguish
-duplicate steps. Dry runs check filenames and file sizes only. Execution
+duplicate steps. Legacy dry runs check filenames and file sizes only. Execution
 streams gzip and Zstandard through decoders, rejecting empty output,
 truncation within a stream and reported decoder errors. Bytes can reach
 MySQL before an error is detected. A missing whole frame or corruption
@@ -55,7 +121,7 @@ Chunk numbers are unsigned decimal u64 values. Leading zeroes are accepted,
 so 01 and 1 for the same table conflict. Tables require matching database
 files and chunks require matching table files. Schema-only dumps are allowed.
 
-The optional regular file `metadata` is reported and ignored. Missing chunks,
+For legacy dumps, the optional regular file `metadata` is reported and ignored. Missing chunks,
 gaps, row counts, SQL syntax, object names inside SQL and dump completeness
 are **not verified**. Check them independently. Unknown entries, including
 partial metadata, symlinks, subdirectories, subchunks,
@@ -107,7 +173,7 @@ After a worker reports failure, workers stop starting files and wait for
 in-flight clients. Earlier changes may persist, including part of the failing
 file. Discard the instance and retry on another fresh one.
 There is no rollback, resume, dependency sorting, deferred
-indexing, cross-file session state, checksum verification or SQL sandbox.
+indexing, cross-file session state or SQL sandbox.
 
 ## Check locally
 
@@ -139,3 +205,9 @@ and loads that directory unchanged on another server. The sample covers
 two simple InnoDB tables, UTF-8, NULL and escapes. It also checks dry runs,
 nonempty target refusal and a duplicate key failure. Other upstream versions,
 output modes and dependent tables are outside this test.
+
+The native test keeps the verified upstream server as a source and starts
+a second empty MySQL 8 container. It compares SHOW CREATE and all rows
+for four tables including an empty table, exact decimals, unsigned BIGINT
+and binary values. It also checks that missing, changed, truncated and
+unfinished dumps leave the target schema absent.

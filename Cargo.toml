@@ -2,8 +2,12 @@
 name = "myloader-rs"
 version = "0.1.0"
 edition = "2021"
+default-run = "myloader-rs"
 publish = false
 
 [dependencies]
 flate2 = "1"
 zstd = "0.13"
+mysql = { version = "26", default-features = false, features = ["minimal-rust"] }
+sha2 = "0.10"
+hex = "0.4"

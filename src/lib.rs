@@ -1,10 +1,14 @@
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{self, Read, Write},
     path::Path,
 };
 
-const MAX_FILES: usize = 100_000;
+pub const MAX_FILES: usize = 100_000;
+const MANIFEST: &str = "mydumper-rs.manifest";
+const NATIVE: &str = ".native.sql";
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Step {
@@ -16,10 +20,19 @@ enum Step {
 pub struct Plan {
     files: BTreeMap<Step, String>,
     metadata: bool,
+    native: bool,
 }
 
 pub fn identifier(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+pub fn database(s: &str) -> bool {
+    identifier(s)
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "mysql" | "sys" | "information_schema" | "performance_schema"
+        )
 }
 
 fn sql_name(name: &str) -> &str {
@@ -29,7 +42,9 @@ fn sql_name(name: &str) -> &str {
 }
 
 fn parse(name: &str) -> Option<Step> {
-    let base = sql_name(name).strip_suffix(".sql")?;
+    let base = name
+        .strip_suffix(NATIVE)
+        .or_else(|| sql_name(name).strip_suffix(".sql"))?;
     if let Some(db) = base.strip_suffix("-schema-create") {
         return identifier(db).then(|| Step::Database(db.into()));
     }
@@ -48,8 +63,50 @@ fn parse(name: &str) -> Option<Step> {
 }
 
 impl Plan {
+    pub fn seal(dir: &Path, written: usize) -> io::Result<()> {
+        let plan = Self::inventory(dir, true).map_err(io::Error::other)?;
+        if !plan.native || plan.files.len() != written {
+            return Err(io::Error::other("unexpected output inventory"));
+        }
+        let bytes = plan.manifest(dir)?;
+        let mut file = fs::File::create_new(dir.join(MANIFEST))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::remove_file(dir.join("dump.partial"))
+    }
+
     pub fn scan(dir: &Path) -> Result<Self, String> {
+        let plan = Self::inventory(dir, false)?;
+        if plan.native {
+            let expected = plan.manifest(dir).map_err(|e| e.to_string())?;
+            let mut actual = Vec::new();
+            fs::File::open(dir.join(MANIFEST))
+                .and_then(|f| f.take(expected.len() as u64 + 1).read_to_end(&mut actual))
+                .map_err(|e| format!("missing or unreadable native manifest: {e}"))?;
+            if actual != expected {
+                return Err("native manifest or SHA-256 mismatch".into());
+            }
+        }
+        Ok(plan)
+    }
+
+    // Reconstruct the canonical inventory from validated filenames only.
+    // No path from an untrusted manifest is ever opened.
+    fn manifest(&self, dir: &Path) -> io::Result<Vec<u8>> {
+        let mut bytes = b"mydumper-rs v1 sha256\n".to_vec();
+        for name in self.files.values() {
+            let mut hash = Sha256::new();
+            let size = io::copy(&mut fs::File::open(dir.join(name))?, &mut hash)?;
+            writeln!(bytes, "{:x} {size} {name}", hash.finalize())?;
+        }
+        writeln!(bytes, "complete {}", self.files.len())?;
+        Ok(bytes)
+    }
+
+    fn inventory(dir: &Path, sealing: bool) -> Result<Self, String> {
         let mut files = BTreeMap::new();
+        let mut native = false;
         let mut metadata = false;
         let mut names = BTreeSet::new();
         for result in fs::read_dir(dir).map_err(|e| format!("cannot scan {dir:?}: {e}"))? {
@@ -61,6 +118,14 @@ impl Plan {
             if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
                 return Err(format!("expected regular file: {name:?}"));
             }
+            if sealing && name == "dump.partial" {
+                continue;
+            }
+            if name == MANIFEST {
+                native = true;
+                continue;
+            }
+            native |= name.ends_with(NATIVE);
             if name == "metadata" {
                 metadata = true;
                 continue;
@@ -71,12 +136,7 @@ impl Plan {
             let step =
                 parse(&name).ok_or_else(|| format!("unsupported or invalid file: {name:?}"))?;
             match &step {
-                Step::Database(db)
-                    if matches!(
-                        db.to_ascii_lowercase().as_str(),
-                        "mysql" | "sys" | "information_schema" | "performance_schema"
-                    ) =>
-                {
+                Step::Database(db) if !database(db) => {
                     return Err(format!("reserved database: {db}"))
                 }
                 Step::Database(_) | Step::Table(..)
@@ -110,7 +170,14 @@ impl Plan {
                 _ => {}
             }
         }
-        Ok(Self { files, metadata })
+        if native && (metadata || files.values().any(|n| !n.ends_with(NATIVE))) {
+            return Err("mixed native and legacy dump".into());
+        }
+        Ok(Self {
+            files,
+            metadata,
+            native,
+        })
     }
 
     pub fn schemas(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
@@ -139,7 +206,9 @@ impl Plan {
     }
 
     pub fn describe(&self) {
-        if self.metadata {
+        if self.native {
+            println!("native v1 manifest and SHA-256 verified");
+        } else if self.metadata {
             println!("metadata present (ignored, completeness unverified)");
         }
         println!("{} SQL files", self.files.len());
