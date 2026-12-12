@@ -11,6 +11,8 @@ use std::{
     thread,
 };
 
+mod batch;
+
 const HELP: &str =
     "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
 Default: validate files and compression and print the plan offline.
@@ -19,6 +21,7 @@ Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1."
 struct Target<'a> {
     port: u16,
     login: &'a str,
+    batch: bool,
 }
 
 impl Target<'_> {
@@ -72,27 +75,53 @@ impl Target<'_> {
     }
 
     fn restore(&self, dir: &Path, plan: &Plan, threads: usize) -> Result<(), String> {
+        if self.batch && !plan.is_native() {
+            return Err("--batch-native requires a native dump".into());
+        }
+        let schemas = if self.batch {
+            batch::preflight(dir, plan)?
+        } else {
+            Default::default()
+        };
         self.check_empty()?;
         for (name, db) in plan.schemas() {
-            self.send(dir, name, db)?;
+            self.send(dir, name, db, None)?;
         }
         load_tables(plan.tables(), threads, |db, name| {
-            self.send(dir, name, Some(db))
+            let batch = self
+                .batch
+                .then(|| batch::Batch::check(self, db, name, dir, &schemas))
+                .transpose()?;
+            self.send(dir, name, Some(db), batch)
         })
     }
 
-    fn send(&self, dir: &Path, name: &str, db: Option<&str>) -> Result<(), String> {
+    fn send(
+        &self,
+        dir: &Path,
+        name: &str,
+        db: Option<&str>,
+        batch: Option<batch::Batch>,
+    ) -> Result<(), String> {
         let mut file = input(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
         let mut cmd = self.client();
         if let Some(db) = db {
             cmd.arg(format!("--database={db}"));
+        }
+        if batch.is_some() {
+            cmd.arg(format!("--max-allowed-packet={}", batch::MAX_LINE));
         }
         let mut child = cmd
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|e| format!("{name}: cannot start mysql: {e}"))?;
         // Close stdin before waiting, even after a read or pipe error.
-        let copied = io::copy(&mut file, &mut child.stdin.take().unwrap());
+        let mut stdin = child.stdin.take().unwrap();
+        let copied = match batch {
+            Some(batch) => batch.copy(file, &mut stdin),
+            None => io::copy(&mut file, &mut stdin),
+        };
+        drop(stdin);
         let status = child.wait().map_err(|e| format!("{name}: {e}"))?;
         if !status.success() {
             return Err(format!("{name}: mysql failed ({status})"));
@@ -177,11 +206,12 @@ fn run(args: &[String]) -> Result<(), String> {
     let target = match opts {
         [] => None,
         [flag] if flag == "--dry-run" => None,
-        [execute, p, port, l, login]
+        [execute, p, port, l, login, extra @ ..]
             if execute == "--execute"
                 && p == "--port"
                 && l == "--login-path"
-                && plan::identifier(login) =>
+                && plan::identifier(login)
+                && (extra.is_empty() || matches!(extra, [s] if s == "--batch-native")) =>
         {
             Some(Target {
                 port: port
@@ -190,6 +220,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .filter(|&n| n > 0)
                     .ok_or("invalid TCP port")?,
                 login,
+                batch: !extra.is_empty(),
             })
         }
         _ => return Err(help()),
@@ -207,8 +238,16 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
-        Ok(()) => ExitCode::SUCCESS,
+    let args: Vec<_> = env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => {
+            if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {
+                println!("\nOptional for trusted native InnoDB dumps on an exclusive target:\n\
+                    myloader-rs DIRECTORY --execute --port PORT --login-path NAME --batch-native [--threads 1..32]\n\
+                    Each batch commits independently. Discard the target on failure. No resume.");
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE

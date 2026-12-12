@@ -21,7 +21,7 @@ loader=target/debug/myloader-rs
 start_server() {
     stop_server
     server=$(docker run -d --rm -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_ROOT_HOST=% \
-        -p 127.0.0.1::3306 mysql:8.0)
+        -p 127.0.0.1::3306 mysql:8.0 "$@")
     port=$(docker port "$server" 3306/tcp | sed -n 's/^127\.0\.0\.1://p')
     [[ "$port" =~ ^[0-9]+$ ]]
     client=(mysql --no-defaults --login-path=ci --protocol=TCP -h127.0.0.1 -P"$port" --default-character-set=utf8mb4 -BN)
@@ -442,3 +442,36 @@ echo 'INSERT INTO notes VALUES (1,NULL);' > "$dump/shop.notes.3.sql"
 expected_error="shop.notes.3.sql: mysql failed"
 expect_failure "$loader" "$dump" "${execute[@]}" --threads 2
 [[ $(sql 'SELECT COUNT(*) FROM shop.notes') == 2 ]]
+
+# Exercise batching separately so the default-path assertions above still run.
+start_server
+sql "CREATE DATABASE bat CHARACTER SET utf8mb4;
+     CREATE TABLE bat.a (id BIGINT UNSIGNED PRIMARY KEY, n DECIMAL(12,2), v TEXT) ENGINE=InnoDB;
+     INSERT INTO bat.a VALUES (0,NULL,''),(18446744073709551615,-12.30,CONVERT(X'272C3B5C0AE88CB6' USING utf8mb4));
+     CREATE TABLE bat.b (v LONGBLOB) ENGINE=InnoDB;
+     INSERT INTO bat.b VALUES (X'00FF'),(X'00FF'),(REPEAT(X'00FF',160000)),(NULL);"
+batch_snapshot() {
+    sql 'SHOW CREATE DATABASE bat; SHOW TABLES FROM bat;
+         SHOW CREATE TABLE bat.a; SELECT id,n,HEX(v) FROM bat.a ORDER BY id;
+         SHOW CREATE TABLE bat.b; SELECT HEX(v) FROM bat.b ORDER BY LENGTH(v);'
+}
+batch_snapshot > "$work/before-batch"
+MYDUMPER_USER=root MYDUMPER_PASSWORD='' target/debug/mydumper-rs "$work/batch" \
+    --database bat --port "$port" --rows-per-file 3
+start_server
+expected_error="requires a native dump"
+expect_failure "$loader" "$dump" "${execute[@]}" --batch-native
+"$loader" "$work/batch" "${execute[@]}" --batch-native --threads 2
+batch_snapshot > "$work/after-batch"
+diff -u "$work/before-batch" "$work/after-batch"
+echo "Batched native DDL, duplicate rows, large row and special values verified"
+
+# Reuse the two-container cleanup trap for a fresh pair with opposite offsets.
+docker rm -f "$source_server" >/dev/null
+source_server=
+start_server --default-time-zone=+09:00
+source_server=$server
+batch_port=$port
+server=
+start_server --default-time-zone=-07:00
+python3 tests/batch_time.py "$batch_port" "$port" "$work/batch-time"
