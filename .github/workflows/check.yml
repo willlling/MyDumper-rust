@@ -27,3 +27,25 @@ jobs:
           sudo apt-get install -y mysql-client-8.0 zstd ./mydumper.deb
       - name: Restore into disposable MySQL 8 containers
         run: bash tests/mysql8.sh
+
+  release:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and exercise release binaries offline
+        run: bash benchmarks/release.sh
+      - name: Benchmark disposable MySQL 8 instances
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client-8.0 mysql-server-core-8.0 time
+          # Run a private package binary with its own data directories.
+          apt-get download mysql-server-core-8.0
+          dpkg-deb -x mysql-server-core-8.0_*.deb "$RUNNER_TEMP/mysql"
+          PATH="$RUNNER_TEMP/mysql/usr/sbin:$PATH" python3 -u benchmarks/mysql8.py
