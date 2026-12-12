@@ -42,6 +42,7 @@ start() {
     fi
     for _ in {1..90}; do
         if [[ $(sql "$port" "$query" 2>/dev/null) == "$expected" ]]; then
+            printf '%s MySQL ' "$1"
             sql "$port" 'SELECT VERSION()' | grep '^8\.0\.'
             return
         fi
@@ -67,6 +68,7 @@ sql "$src" "CREATE DATABASE shop CHARACTER SET utf8mb4;
     CREATE TABLE blank(id INT PRIMARY KEY);
     CREATE TABLE obsolete(i INT);"
 dump A
+echo 'B updates key 1, deletes 4/7/9, fills 2, appends 10, alters bag and replaces obsolete with added'
 sql "$src" "USE shop;
     UPDATE records SET label='茶🌱',payload=X'00FF0A',price=-1.25 WHERE id=1;
     DELETE FROM records WHERE id IN (4,7,9);
@@ -78,9 +80,12 @@ sql "$src" "USE shop;
     INSERT INTO added VALUES (5);"
 dump B
 delta=target/debug/mydumper-delta
+echo 'Pack A to B'
 "$delta" pack "$work/A" "$work/B" "$work/D"
+echo 'Materialize B from A and the delta'
 "$delta" materialize "$work/A" "$work/D" "$work/restored"
 diff -r "$work/B" "$work/restored"
+echo 'All reconstructed files match B byte for byte'
 wc -c "$work/D/"*
 target/debug/myloader-rs "$work/restored" --execute --port "$dst" --login-path delta
 compare() {
@@ -93,12 +98,14 @@ compare() {
 compare "$src" > "$work/expected"
 compare "$dst" > "$work/actual"
 diff -u "$work/expected" "$work/actual"
+echo 'Database and table DDL, table list and all rows match, including duplicate rows without a key'
 cat "$work/actual"
 reject() {
     if "$delta" materialize "$work/$1" "$work/D" "$work/$2"; then exit 1; fi
     [[ ! -e "$work/$2/mydumper-rs.manifest" ]]
     if target/debug/myloader-rs "$work/$2" --dry-run; then exit 1; fi
+    echo "Rejected $2 without a loadable snapshot"
 }
-reject B wrong
+reject B wrong-base
 printf x >> "$work/D/shop.records.00000.native.sql"
-reject A corrupt
+reject A corrupt-delta

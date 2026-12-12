@@ -24,7 +24,10 @@ and SHA-256, so an update to an old key or a late insert below the maximum
 key is covered. A primary-key watermark would miss these changes and deletes.
 Materialization follows only B's inventory, including sparse chunk numbers,
 schema changes and empty tables. A missing table or chunk disappears. File
-boundaries and row ordering affect reuse. There is no binlog position,
+boundaries and row ordering affect reuse. In an ordered export, a deletion
+in one chunk and an insertion several chunks later can shift every intervening
+chunk by one row, requiring each of those files to be copied in full.
+There is no binlog position,
 transaction replay, point-in-time recovery or proof of chronological order.
 
 The counters report SQL bytes only. Reused bytes come from A. Written bytes
@@ -65,7 +68,8 @@ bash -n tests/delta-mysql8.sh
 bash tests/delta-mysql8.sh
 ```
 
-The existing Cargo CI includes the offline cases. The independent integration
+Cargo CI includes the offline cases. On pull requests and pushes to main,
+the Linux MySQL job also runs the two-server delta test. The integration
 script needs MySQL 8.0 client tools including `mysql_config_editor`. On Linux
 it launches two Docker containers from `mysql:8.0`. On macOS put a MySQL 8.0
 distribution's bin directory on PATH and provide Python 3. Run only on a
