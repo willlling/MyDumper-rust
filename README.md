@@ -93,6 +93,31 @@ before retrying. There is no reconnect or fallback. On error workers
 stop taking tables, in-flight streams may drain, and uncommitted
 transactions roll back on disconnect. Discard any partial directory.
 
+### Split a table across readers
+
+Append `--split-primary-key` after both parallel options to process tables
+in catalog order and use the reader pool **within** each table. For example,
+
+```sh
+cargo run --locked --bin mydumper-rs -- range-backup --database shop --port 3306 --rows-per-file 10000 --threads 4 --allow-global-read-lock --split-primary-key
+```
+
+The same global write pause, deadlines, grants and N+2 peak apply. Only
+after unlock, one existing reader finds MIN and MAX for a single-column
+TINYINT, SMALLINT, MEDIUMINT, INT or BIGINT primary key (signed or unsigned).
+Up to N adjacent inclusive intervals divide the key span. Readers stream
+each interval in ascending key order using their original snapshots.
+An empty table gets DDL only. A missing, composite or noninteger primary
+key uses one ordinary whole-table scan for otherwise supported tables.
+
+Ranges divide key space, so gaps and skew can leave readers idle. This
+mode can cost more on many small tables. Each range starts its own
+row-limited files. Numeric suffixes start at range index times 100000
+(the existing total SQL file cap), then increment locally. Gaps are
+intentional and numeric replay preserves primary key order regardless
+of completion order. Changing reader count can change file boundaries.
+A failed range aborts the export under the same partial-directory rules.
+
 ### Native integrity checks
 
 Each SQL filename below ends in `.native.sql` instead of `.sql` for
@@ -259,3 +284,10 @@ shared revision, every key and binary payload, multiple chunks and an
 empty table on a separate empty server. It also denies lock privileges,
 blocks lock acquisition and kills a streaming reader in separate runs,
 checking session cleanup, write progress and rejection of partial output.
+
+The range test checks distinct simultaneous connection IDs and exact
+predicates for rows 1–4096 and 4097–8192 of the same table. It kills one
+reader in a failure run. A successful run checks changes on both sides of
+the split and across tables at one restored revision, all IDs and binary
+values, empty and singleton tables, signed and unsigned BIGINT endpoints,
+sparse keys and whole-table fallback on a fresh target.
