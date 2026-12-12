@@ -1,4 +1,5 @@
 use myloader_rs as plan;
+mod resume;
 
 use plan::{compression::input, Plan};
 use std::{
@@ -134,16 +135,34 @@ fn load_tables(
     failure.into_inner().map_or(Ok(()), Err)
 }
 
+fn help() -> String {
+    format!("{HELP}\n\nNative InnoDB restore on an exclusive target with MYLOADER_USER and MYLOADER_PASSWORD:\n\
+    myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT")
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     if matches!(args,[s] if s=="--help" || s=="-h") {
-        println!("{HELP}");
+        println!("{}", help());
         return Ok(());
     }
     let Some((dir, opts)) = args.split_first() else {
-        return Err(HELP.into());
+        return Err(help());
     };
     if dir.starts_with('-') {
-        return Err(HELP.into());
+        return Err(help());
+    }
+    if let [execute, p, port, mode, receipt] = opts {
+        if execute == "--execute"
+            && p == "--port"
+            && matches!(mode.as_str(), "--resumable" | "--resume")
+        {
+            let port = port
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or("invalid TCP port")?;
+            return resume::restore(Path::new(dir), port, Path::new(receipt), mode == "--resume");
+        }
     }
     let (opts, threads) = match opts {
         [rest @ .., flag, n] if flag == "--threads" => (
@@ -173,7 +192,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 login,
             })
         }
-        _ => return Err(HELP.into()),
+        _ => return Err(help()),
     };
     let dir = Path::new(dir);
     let plan = Plan::scan(dir)?;

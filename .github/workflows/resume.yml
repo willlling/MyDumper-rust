@@ -1,0 +1,20 @@
+name: Native restore faults
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  resume:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - name: Build disposable MySQL 8 environment
+        run: docker build -t restore-faults - < tests/resume.Dockerfile
+      - name: Disconnect during real MySQL transactions
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/tests/resume.py:/tmp/restore/resume.py:ro" \
+            -v "$PWD/target/debug/myloader-rs:/tmp/restore/target/debug/myloader-rs:ro" \
+            -v "$PWD/target/debug/mydumper-rs:/tmp/restore/target/debug/mydumper-rs:ro" \
+            restore-faults

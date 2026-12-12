@@ -22,6 +22,7 @@ pub struct Plan {
     files: BTreeMap<Step, String>,
     metadata: bool,
     native: bool,
+    verified: Option<Vec<u8>>,
 }
 
 pub fn identifier(s: &str) -> bool {
@@ -80,7 +81,7 @@ impl Plan {
     }
 
     pub fn scan(dir: &Path) -> Result<Self, String> {
-        let plan = Self::inventory(dir, false)?;
+        let mut plan = Self::inventory(dir, false)?;
         if plan.native {
             let expected = plan.manifest(dir).map_err(|e| e.to_string())?;
             let mut actual = Vec::new();
@@ -90,6 +91,7 @@ impl Plan {
             if actual != expected {
                 return Err("native manifest or SHA-256 mismatch".into());
             }
+            plan.verified = Some(expected);
         }
         plan.validate_streams(dir).map_err(|e| e.to_string())?;
         Ok(plan)
@@ -193,7 +195,12 @@ impl Plan {
             files,
             metadata,
             native,
+            verified: None,
         })
+    }
+
+    pub fn verified_manifest(&self) -> Option<&[u8]> {
+        self.verified.as_deref()
     }
 
     pub fn schemas(&self) -> impl Iterator<Item = (&str, Option<&str>)> {

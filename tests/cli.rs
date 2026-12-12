@@ -83,6 +83,33 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn resume_requires_native_input_and_serial_execute() {
+    let s = Sandbox::new();
+    for mode in ["--resumable", "--resume"] {
+        let args = [
+            "fixtures/shop",
+            "--execute",
+            "--port",
+            "3307",
+            mode,
+            "receipt",
+        ];
+        let out = s.cli().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires a native dump"));
+        let out = s
+            .cli()
+            .args(args)
+            .args(["--threads", "2"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"));
+    }
+    assert!(!s.0.join("log").exists());
+}
+
+#[test]
 fn numeric_order_across_stages() {
     let s = Sandbox::new();
     let files = [
