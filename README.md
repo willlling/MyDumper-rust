@@ -25,6 +25,23 @@ cargo run --locked -- backup --dry-run
 cargo run --locked -- backup --execute --port 3307 --login-path restore_demo --threads 2
 ```
 
+Compression defaults to off. With the source environment set as above,
+choose one codec after the positive row limit and before any parallel
+options. Only use the parallel example with permission to take the global
+read lock described below.
+
+```bash
+cargo run --locked --bin mydumper-rs -- backup-gz --database shop --port 3306 --rows-per-file 10000 --compress gzip
+cargo run --locked --bin mydumper-rs -- backup-zst --database shop --port 3306 --rows-per-file 10000 --compress zstd --threads 2 --allow-global-read-lock
+cargo run --locked -- backup-zst --dry-run
+```
+
+Both codecs work with serial export, concurrent tables and
+`--split-primary-key`. Each active writer buffers SQL and streams it into
+one independent file per schema or chunk. Each file is finalized, flushed
+and synced before sealing. Zstd output includes a frame checksum.
+The restore command is identical for all modes.
+
 Use the option order shown and a positive row limit. By default the Rust mysql driver
 uses one connection, one read-only REPEATABLE READ transaction with
 WITH CONSISTENT SNAPSHOT, and one streaming SELECT per table. InnoDB row
@@ -120,12 +137,13 @@ A failed range aborts the export under the same partial-directory rules.
 
 ### Native integrity checks
 
-Each SQL filename below ends in `.native.sql` instead of `.sql` for
-native dumps. The exporter exclusively creates the directory and files.
+Native files use `.native.sql`, `.native.sql.gz` or `.native.sql.zst`.
+For example, `shop.items.00000.native.sql.gz` is the first gzip chunk. The exporter exclusively creates the directory and files.
 Keep failed output for inspection only and retry with a new path.
 `dump.partial` remains until the last step. After commit, the exporter
 reads back the files and writes `mydumper-rs.manifest` with a version 1
-header, SHA-256, byte length and filename per SQL file in plan order,
+header, SHA-256 and length of the stored bytes (including compression),
+and exact filename per SQL file in plan order,
 then a completion record with the count. Dry run and execution both
 rebuild and compare this inventory before starting any client. Missing
 manifests, unexpected entries, mixed formats, incomplete output and
@@ -173,11 +191,17 @@ nonempty, regular SQL files. Entries are processed in the following order.
 
 Any SQL filename can also end in `.sql.gz` or `.sql.zst` in place of
 `.sql`. Mixed formats are allowed. Compression does not distinguish
-duplicate steps. Legacy dry runs check filenames and file sizes only. Execution
-streams gzip and Zstandard through decoders, rejecting empty output,
-truncation within a stream and reported decoder errors. Bytes can reach
-MySQL before an error is detected. A missing whole frame or corruption
-without a checksum can escape detection.
+duplicate steps. Before sealing a native dump and before any restore client
+starts, every SQL file is streamed to EOF offline. Dry runs perform the
+same checks. Empty output, decoder errors, truncation within a frame and
+gzip or zstd signatures in plain files fail preflight. Restore reopens
+and decodes files again. This costs additional reads and CPU but requires
+no temporary SQL copies. Zstd windows are limited to 128 MiB per decoder.
+There is no total decoded size or time limit.
+
+Only restore trusted, immutable input. This check cannot validate SQL
+semantics. Legacy archives can lose a whole frame or suffer corruption
+without a checksum and still decode successfully.
 
 Within a stage, database and table names sort by ASCII bytes, then chunks
 sort numerically (2 before 10). Names use 1–64 ASCII letters, digits or
@@ -253,7 +277,7 @@ They exercise ordering, input rejection, preflight, streaming and failure
 handling. The GitHub Actions MySQL job runs a separate end-to-end test.
 
 On an isolated Ubuntu 24.04 amd64 runner with Docker, the Oracle MySQL 8
-client (including mysql_config_editor), gzip, zstd and MyDumper 1.0.19-1
+client (including mysql_config_editor), gzip, zstd, Python 3 and MyDumper 1.0.19-1
 installed as in [the workflow](.github/workflows/check.yml), run
 
 ```sh
@@ -272,12 +296,16 @@ nonempty target refusal and a duplicate key failure. Other upstream versions,
 output modes and dependent tables are outside this test.
 
 The native test keeps the verified upstream server as a source and starts
-a second empty MySQL 8 container. It compares SHOW CREATE and all rows
+a second empty MySQL 8 container. For plain, gzip, zstd and primary-key
+split zstd exports it compares SHOW CREATE and all rows
 for four tables including an empty table, exact decimals, unsigned BIGINT
 and binary values. It also checks that missing, changed, truncated and
-unfinished dumps leave the target schema absent.
+unfinished dumps leave the target schema absent. For both codecs the
+test rewrites the manifest hash and length after truncating, corrupting
+or replacing the last samples chunk with plain text. Both dry run and
+execution must still reject each directory before CREATE DATABASE.
 
-The parallel test uses a synthetic writer advancing three tables in one
+For plain, gzip and zstd, the parallel test uses a synthetic writer advancing three tables in one
 transaction. It observes two simultaneous SELECTs via Performance Schema,
 checks that a later commit precedes dump completion, then verifies the
 shared revision, every key and binary payload, multiple chunks and an

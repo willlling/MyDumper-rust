@@ -105,9 +105,13 @@ snapshot() {
 snapshot | tee "$work/source"
 export_native() {
     MYDUMPER_USER=root MYDUMPER_PASSWORD='' target/debug/mydumper-rs "$1" \
-        --database shop --port "$port" --rows-per-file 2
+        --database shop --port "$port" --rows-per-file 2 "${@:2}"
 }
 export_native "$native"
+export_native "$native-gzip" --compress gzip
+export_native "$native-zstd" --compress zstd
+export_native "$native-split" --compress zstd --threads 2 --allow-global-read-lock --split-primary-key
+[[ -f $native-split/shop.samples.100000.native.sql.zst ]]
 [[ -f $native/shop.notes.00001.native.sql && -f $native/shop.samples.00001.native.sql ]]
 "$loader" "$native" --dry-run
 sql 'CREATE VIEW shop.unsupported AS SELECT id FROM shop.items'
@@ -133,7 +137,7 @@ sql "CREATE DATABASE versions;
      GRANT SELECT, TRIGGER, EVENT ON *.* TO 'reader'@'%';"
 parallel_dump() {
     MYDUMPER_USER=reader MYDUMPER_PASSWORD='' target/debug/mydumper-rs "$1" \
-        --database versions --port "$port" --rows-per-file 1024 --threads 2 --allow-global-read-lock
+        --database versions --port "$port" --rows-per-file 1024 "${@:2}" --threads 2 --allow-global-read-lock
 }
 advance="START TRANSACTION;
     UPDATE versions.a SET rev=rev+1 WHERE id=1;
@@ -199,28 +203,67 @@ if wait "$export_pid"; then echo "Lost reader accepted"; exit 1; fi
 grep 'error:' "$work/killed.log"
 check_abort "$work/killed"
 
-parallel_dir=$work/consistent
-before=$(revision)
-while [[ ! -e $work/stop ]]; do sql "$advance"; done &
-writer=$!
-until (( $(revision) > before )); do kill -0 "$writer"; done
-parallel_dump "$parallel_dir" >"$work/progress" &
-export_pid=$!
-observe_scans
-during=$(revision)
-while (( $(revision) <= during )); do kill -0 "$writer"; kill -0 "$export_pid"; done
-after=$(revision)
-[[ -f $parallel_dir/dump.partial ]]
-echo "Writer advanced from $during to $after while dump was incomplete"
-wait "$export_pid"
-touch "$work/stop"
-wait "$writer"
-cat "$work/progress"
-diff -u <(printf '%s\n' 'a: 8192 rows' 'b: 8192 rows' 'empty_table: 0 rows' 'z: 1 rows') "$work/progress"
-for table in a b; do [[ -f $parallel_dir/versions.$table.00007.native.sql ]]; done
-[[ ! -f $parallel_dir/versions.empty_table.00000.native.sql ]]
-"$loader" "$parallel_dir" --dry-run
+source_server=$server
+source_port=$port
+source_client=("${client[@]}")
+server=
+for mode in plain gzip zstd; do
+    echo "Testing concurrent snapshot with $mode"
+    port=$source_port
+    client=("${source_client[@]}")
+    compression=()
+    suffix=
+    if [[ $mode != plain ]]; then compression=(--compress "$mode"); fi
+    case $mode in
+        gzip) suffix=.gz ;;
+        zstd) suffix=.zst ;;
+    esac
+    parallel_dir=$work/consistent-$mode
+    before=$(revision)
+    while [[ ! -e $work/stop-$mode ]]; do sql "$advance"; done &
+    writer=$!
+    until (( $(revision) > before )); do kill -0 "$writer"; done
+    parallel_dump "$parallel_dir" "${compression[@]}" >"$work/progress" &
+    export_pid=$!
+    observe_scans
+    during=$(revision)
+    while (( $(revision) <= during )); do kill -0 "$writer"; kill -0 "$export_pid"; done
+    after=$(revision)
+    [[ -f $parallel_dir/dump.partial ]]
+    echo "Writer advanced from $during to $after while dump was incomplete"
+    wait "$export_pid"
+    touch "$work/stop-$mode"
+    wait "$writer"
+    cat "$work/progress"
+    diff -u <(printf '%s\n' 'a: 8192 rows' 'b: 8192 rows' 'empty_table: 0 rows' 'z: 1 rows') "$work/progress"
+    for table in a b; do [[ -f $parallel_dir/versions.$table.00007.native.sql$suffix ]]; done
+    [[ ! -f $parallel_dir/versions.empty_table.00000.native.sql$suffix ]]
+    "$loader" "$parallel_dir" --dry-run
 
+    # Keep both containers alive on distinct randomly published ports.
+    start_server
+    expected_error=dump.partial
+    expect_failure "$loader" "$work/killed" "${execute[@]}"
+    [[ $(sql "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='versions'") == 0 ]]
+    "$loader" "$parallel_dir" "${execute[@]}" --threads 2
+    restored=$(revision)
+    (( restored > before && restored <= during ))
+    for table in a b z; do
+        total=8192
+        if [[ $table == z ]]; then total=1; fi
+        valid=$(sql "SELECT COUNT(*), SUM(id BETWEEN 1 AND $total
+             AND rev=IF(id=1,$restored,0)
+             AND payload=REPEAT(UNHEX(LPAD(HEX(id),4,'0')),1024))
+             FROM versions.$table")
+        [[ $valid == "$total"$'\t'"$total" ]]
+        echo "versions.$table: all $total IDs, revisions and payloads verified at revision $restored"
+    done
+    [[ $(sql 'SELECT COUNT(*) FROM versions.empty_table') == 0 ]]
+    echo "Empty table verified"
+done
+
+port=$source_port
+client=("${source_client[@]}")
 # Reuse the synthetic source. Change both halves of a and two other
 # tables atomically. Enlarge a so each streaming query exceeds TCP buffers.
 sql "UPDATE versions.a SET payload=REPEAT(payload,4), rev=0;
@@ -301,28 +344,6 @@ for t in unkeyed pair words; do [[ ! -f $ranges/versions.$t.100000.native.sql ]]
 [[ ! -f $ranges/versions.empty_table.00000.native.sql ]]
 "$loader" "$ranges" --dry-run
 
-# Keep both containers alive on distinct randomly published ports.
-source_server=$server
-server=
-start_server
-expected_error=dump.partial
-expect_failure "$loader" "$work/killed" "${execute[@]}"
-[[ $(sql "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='versions'") == 0 ]]
-"$loader" "$parallel_dir" "${execute[@]}" --threads 2
-restored=$(revision)
-(( restored > before && restored <= during ))
-for table in a b z; do
-    total=8192
-    if [[ $table == z ]]; then total=1; fi
-    valid=$(sql "SELECT COUNT(*), SUM(id BETWEEN 1 AND $total
-         AND rev=IF(id=1,$restored,0)
-         AND payload=REPEAT(UNHEX(LPAD(HEX(id),4,'0')),1024))
-         FROM versions.$table")
-    [[ $valid == "$total"$'\t'"$total" ]]
-    echo "versions.$table: all $total IDs, revisions and payloads verified at revision $restored"
-done
-[[ $(sql 'SELECT COUNT(*) FROM versions.empty_table') == 0 ]]
-echo "Empty table verified"
 start_server
 expected_error=dump.partial
 expect_failure "$loader" "$work/range-killed" "${execute[@]}"
@@ -366,10 +387,55 @@ for fault in missing truncated changed partial; do
     [[ $(sql "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='shop'") == 0 ]]
     echo "$fault rejected with target schema absent"
 done
-"$loader" "$native" "${execute[@]}" --threads 2
-snapshot | tee "$work/target"
+for mode in plain gzip zstd; do
+    input=$native
+    if [[ $mode != plain ]]; then
+        start_server
+        input=$native-$mode
+        suffix=.gz
+        if [[ $mode == zstd ]]; then suffix=.zst; fi
+        chunk=shop.samples.00001.native.sql$suffix
+        [[ -f $input/$chunk && ! -e $input/shop.empty_table.00000.native.sql$suffix ]]
+        for fault in checksum truncated corrupt wrong-format; do
+            bad=$work/$mode-$fault
+            cp -R "$input" "$bad"
+            file=$bad/$chunk
+            case $fault in
+                checksum|truncated) truncate -s -1 "$file" ;;
+                corrupt) python3 -c 'import sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(-1, 2)
+    b = f.read(1)
+    f.seek(-1, 2)
+    f.write(bytes([b[0] ^ 1]))' "$file" ;;
+                wrong-format) printf 'SELECT 1;' > "$file" ;;
+            esac
+            expected_error='native manifest or SHA-256 mismatch'
+            if [[ $fault != checksum ]]; then
+                # Recompute the stored-byte hash to exercise the decoder independently.
+                digest=$(sha256sum "$file" | cut -d ' ' -f1)
+                size=$(stat -c %s "$file")
+                sed -i "s/^.* $chunk$/$digest $size $chunk/" "$bad/mydumper-rs.manifest"
+                expected_error="$chunk: stream failed"
+            fi
+            expect_failure "$loader" "$bad" --dry-run
+            expect_failure "$loader" "$bad" "${execute[@]}"
+            [[ $(sql "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='shop'") == 0 ]]
+            echo "$mode $fault rejected before CREATE DATABASE"
+        done
+    fi
+    "$loader" "$input" --dry-run
+    "$loader" "$input" "${execute[@]}" --threads 2
+    snapshot | tee "$work/target"
+    diff -u "$work/source" "$work/target"
+    echo "Native $mode schema and row comparison passed for all four tables"
+done
+
+start_server
+"$loader" "$native-split" "${execute[@]}" --threads 2
+snapshot >"$work/target"
 diff -u "$work/source" "$work/target"
-echo "Native schema and row comparison passed for all four tables"
+echo "Zstd primary-key split round trip passed"
 
 start_server
 echo 'INSERT INTO notes VALUES (1,NULL);' > "$dump/shop.notes.3.sql"

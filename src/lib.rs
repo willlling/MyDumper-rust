@@ -1,3 +1,4 @@
+pub mod compression;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,9 +43,10 @@ fn sql_name(name: &str) -> &str {
 }
 
 fn parse(name: &str) -> Option<Step> {
-    let base = name
+    let sql = sql_name(name);
+    let base = sql
         .strip_suffix(NATIVE)
-        .or_else(|| sql_name(name).strip_suffix(".sql"))?;
+        .or_else(|| sql.strip_suffix(".sql"))?;
     if let Some(db) = base.strip_suffix("-schema-create") {
         return identifier(db).then(|| Step::Database(db.into()));
     }
@@ -68,6 +70,7 @@ impl Plan {
         if !plan.native || plan.files.len() != written {
             return Err(io::Error::other("unexpected output inventory"));
         }
+        plan.validate_streams(dir)?;
         let bytes = plan.manifest(dir)?;
         let mut file = fs::File::create_new(dir.join(MANIFEST))?;
         file.write_all(&bytes)?;
@@ -88,7 +91,20 @@ impl Plan {
                 return Err("native manifest or SHA-256 mismatch".into());
             }
         }
+        plan.validate_streams(dir).map_err(|e| e.to_string())?;
         Ok(plan)
+    }
+
+    fn validate_streams(&self, dir: &Path) -> io::Result<()> {
+        for name in self.files.values() {
+            let size = compression::input(&dir.join(name))
+                .and_then(|mut stream| io::copy(&mut stream, &mut io::sink()))
+                .map_err(|e| io::Error::other(format!("{name}: stream failed: {e}")))?;
+            if size == 0 {
+                return Err(io::Error::other(format!("{name}: empty SQL stream")));
+            }
+        }
+        Ok(())
     }
 
     // Reconstruct the canonical inventory from validated filenames only.
@@ -125,7 +141,7 @@ impl Plan {
                 native = true;
                 continue;
             }
-            native |= name.ends_with(NATIVE);
+            native |= sql_name(&name).ends_with(NATIVE);
             if name == "metadata" {
                 metadata = true;
                 continue;
@@ -170,7 +186,7 @@ impl Plan {
                 _ => {}
             }
         }
-        if native && (metadata || files.values().any(|n| !n.ends_with(NATIVE))) {
+        if native && (metadata || files.values().any(|n| !sql_name(n).ends_with(NATIVE))) {
             return Err("mixed native and legacy dump".into());
         }
         Ok(Self {
