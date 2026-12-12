@@ -1,4 +1,4 @@
-mod plan;
+use myloader_rs as plan;
 
 use plan::Plan;
 use std::{
