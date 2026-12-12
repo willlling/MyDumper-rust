@@ -7,10 +7,12 @@ use std::{
     io::{self, Read},
     path::Path,
     process::{Command, ExitCode, Stdio},
+    sync::Mutex,
+    thread,
 };
 
 const HELP: &str =
-    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME]
+    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
 Default: validate filenames and print the plan offline.
 Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
 
@@ -28,6 +30,7 @@ impl Target<'_> {
             .arg(format!("--port={}", self.port))
             .args([
                 "--batch",
+                "--default-character-set=utf8mb4",
                 "--skip-column-names",
                 "--binary-mode",
                 "--skip-reconnect",
@@ -68,29 +71,77 @@ impl Target<'_> {
         Ok(())
     }
 
-    fn restore(&self, dir: &Path, plan: &Plan) -> Result<(), String> {
+    fn restore(&self, dir: &Path, plan: &Plan, threads: usize) -> Result<(), String> {
         self.check_empty()?;
-        for (name, db) in plan.entries() {
-            let mut file = File::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
-            let mut cmd = self.client();
-            if let Some(db) = db {
-                cmd.arg(format!("--database={db}"));
-            }
-            let mut child = cmd
-                .stdin(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("{name}: cannot start mysql: {e}"))?;
-            // Close stdin before waiting, even after a read or pipe error.
-            let copied = io::copy(&mut file, &mut child.stdin.take().unwrap());
-            let status = child.wait().map_err(|e| format!("{name}: {e}"))?;
-            if !status.success() {
-                return Err(format!("{name}: mysql failed ({status})"));
-            }
-            let count = copied.map_err(|e| format!("{name}: stream failed: {e}"))?;
-            println!("sent {name} ({count} bytes)");
+        for (name, db) in plan.schemas() {
+            self.send(dir, name, db)?;
         }
+        load_tables(plan.tables(), threads, |db, name| {
+            self.send(dir, name, Some(db))
+        })
+    }
+
+    fn send(&self, dir: &Path, name: &str, db: Option<&str>) -> Result<(), String> {
+        let mut file = input(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        let mut cmd = self.client();
+        if let Some(db) = db {
+            cmd.arg(format!("--database={db}"));
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{name}: cannot start mysql: {e}"))?;
+        // Close stdin before waiting, even after a read or pipe error.
+        let copied = io::copy(&mut file, &mut child.stdin.take().unwrap());
+        let status = child.wait().map_err(|e| format!("{name}: {e}"))?;
+        if !status.success() {
+            return Err(format!("{name}: mysql failed ({status})"));
+        }
+        let count = copied.map_err(|e| format!("{name}: stream failed: {e}"))?;
+        if count == 0 {
+            return Err(format!("{name}: empty SQL stream"));
+        }
+        println!("sent {name} ({count} bytes)");
         Ok(())
     }
+}
+
+fn input(path: &Path) -> io::Result<Box<dyn Read>> {
+    let file = File::open(path)?;
+    Ok(match path.extension().and_then(|s| s.to_str()) {
+        Some("gz") => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        Some("zst") => Box::new(zstd::stream::read::Decoder::new(file)?),
+        _ => Box::new(file),
+    })
+}
+
+fn load_tables(
+    tables: Vec<(&str, Vec<&str>)>,
+    threads: usize,
+    send: impl Fn(&str, &str) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let workers = threads.min(tables.len());
+    let pending = Mutex::new(tables.into_iter());
+    let failure = std::sync::OnceLock::new();
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let Some((db, files)) = pending.lock().unwrap().next() else {
+                    return;
+                };
+                for name in files {
+                    if failure.get().is_some() {
+                        return;
+                    }
+                    if let Err(e) = send(db, name) {
+                        failure.get_or_init(|| e);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    failure.into_inner().map_or(Ok(()), Err)
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -104,6 +155,16 @@ fn run(args: &[String]) -> Result<(), String> {
     if dir.starts_with('-') {
         return Err(HELP.into());
     }
+    let (opts, threads) = match opts {
+        [rest @ .., flag, n] if flag == "--threads" => (
+            rest,
+            n.parse::<usize>()
+                .ok()
+                .filter(|v| (1..=32).contains(v))
+                .ok_or("--threads must be 1..32")?,
+        ),
+        _ => (opts, 1),
+    };
     let target = match opts {
         [] => None,
         [flag] if flag == "--dry-run" => None,
@@ -131,7 +192,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     plan.describe();
     if let Some(target) = target {
-        target.restore(dir, &plan)?;
+        target.restore(dir, &plan, threads)?;
     }
     Ok(())
 }
@@ -143,5 +204,37 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Barrier,
+    };
+
+    #[test]
+    fn two_workers_overlap_and_join_after_failure() {
+        let active = AtomicUsize::new(0);
+        let starts = AtomicUsize::new(0);
+        let gate = Barrier::new(2);
+        let tables = vec![
+            ("db", vec!["a1", "a2"]),
+            ("db", vec!["b1"]),
+            ("db", vec!["c1"]),
+        ];
+        let result = load_tables(tables, 2, |_, name| {
+            assert!(matches!(name, "a1" | "b1"));
+            starts.fetch_add(1, SeqCst);
+            assert!(active.fetch_add(1, SeqCst) < 2);
+            gate.wait();
+            active.fetch_sub(1, SeqCst);
+            Err(name.to_owned())
+        });
+        assert!(result.is_err());
+        assert_eq!(starts.load(SeqCst), 2);
+        assert_eq!(active.load(SeqCst), 0);
     }
 }

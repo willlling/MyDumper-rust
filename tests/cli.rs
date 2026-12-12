@@ -128,6 +128,14 @@ fn malformed_or_incomplete_dumps_fail() {
         &["a-schema-create.sql", "a.t-schema.sql", "a.t.-1.sql"],
         &["a-schema-create.sql", "metadata.partial"],
         &["a-schema-create.sql", "a.t.1.sql.gz"],
+        &["a-schema-create.sql", "A-schema-create.sql.zst"],
+        &[
+            "a-schema-create.sql",
+            "a.t-schema.sql",
+            "a.t.01.sql.gz",
+            "a.t.1.sql.zst",
+        ],
+        &["a-schema-create.sql.gz.zst"],
         &["A-schema-create.sql", "a.t-schema.sql"],
     ] {
         let s = Sandbox::new();
@@ -217,4 +225,77 @@ fn stops_on_failure_and_suppresses_client_output() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("shop-schema-create.sql") && err.contains("17"));
     assert!(!err.contains("private diagnostic"));
+}
+
+fn compress(kind: &str, bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    if kind == "gz" {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    } else {
+        zstd::encode_all(bytes, 1).unwrap()
+    }
+}
+
+impl Sandbox {
+    fn restore_dump(&self, threads: &str) -> Output {
+        self.cli()
+            .arg(self.0.join("dump"))
+            .args([
+                "--execute",
+                "--port",
+                "3307",
+                "--login-path",
+                "demo",
+                "--threads",
+                threads,
+            ])
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn mixed_streams_keep_schema_and_numeric_order() {
+    let s = Sandbox::new();
+    let dump = s.0.join("dump");
+    fs::write(dump.join("a-schema-create.sql.gz"), compress("gz", b"db")).unwrap();
+    fs::write(dump.join("a.t-schema.sql.zst"), compress("zst", b"table")).unwrap();
+    let bytes = vec![42; 1024 * 1024];
+    fs::write(dump.join("a.t.2.sql.gz"), compress("gz", &bytes)).unwrap();
+    fs::write(dump.join("a.t.10.sql.zst"), compress("zst", b"end")).unwrap();
+    assert!(s.restore_dump("4").status.success());
+    assert_eq!(
+        fs::read(s.0.join("sql")).unwrap(),
+        [&b"dbtable"[..], &bytes, b"end"].concat()
+    );
+}
+
+#[test]
+fn broken_streams_stop_before_tables() {
+    for kind in ["gz", "zst"] {
+        let mut truncated = compress(kind, b"CREATE DATABASE a;");
+        truncated.pop();
+        for bad in [truncated, compress(kind, b""), b"invalid".to_vec()] {
+            let s = Sandbox::new();
+            let name = format!("a-schema-create.sql.{kind}");
+            fs::write(s.0.join("dump").join(&name), bad).unwrap();
+            s.add(&["a.t-schema.sql"]);
+            let out = s.restore_dump("2");
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(&name));
+            assert!(!s.log().contains("--database="));
+        }
+    }
+}
+
+#[test]
+fn invalid_threads_never_connect() {
+    let s = Sandbox::new();
+    s.add(&["a-schema-create.sql"]);
+    for value in ["0", "33", "-1", "two"] {
+        assert!(!s.restore_dump(value).status.success());
+    }
+    assert!(!s.0.join("log").exists());
 }

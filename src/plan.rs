@@ -22,8 +22,14 @@ pub fn identifier(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+fn sql_name(name: &str) -> &str {
+    name.strip_suffix(".gz")
+        .or_else(|| name.strip_suffix(".zst"))
+        .unwrap_or(name)
+}
+
 fn parse(name: &str) -> Option<Step> {
-    let base = name.strip_suffix(".sql")?;
+    let base = sql_name(name).strip_suffix(".sql")?;
     if let Some(db) = base.strip_suffix("-schema-create") {
         return identifier(db).then(|| Step::Database(db.into()));
     }
@@ -73,7 +79,9 @@ impl Plan {
                 {
                     return Err(format!("reserved database: {db}"))
                 }
-                Step::Database(_) | Step::Table(..) if !names.insert(name.to_ascii_lowercase()) => {
+                Step::Database(_) | Step::Table(..)
+                    if !names.insert(sql_name(&name).to_ascii_lowercase()) =>
+                {
                     return Err(format!("case collision: {name}"))
                 }
                 _ => {}
@@ -105,16 +113,29 @@ impl Plan {
         Ok(Self { files, metadata })
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
-        self.files.iter().map(|(step, name)| {
-            (
-                name.as_str(),
-                match step {
-                    Step::Database(_) => None,
-                    Step::Table(db, _) | Step::Data(db, ..) => Some(db.as_str()),
-                },
-            )
+    pub fn schemas(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.files.iter().map_while(|(step, name)| match step {
+            Step::Database(_) => Some((name.as_str(), None)),
+            Step::Table(db, _) => Some((name.as_str(), Some(db.as_str()))),
+            Step::Data(..) => None,
         })
+    }
+
+    // BTreeMap iteration already orders each table's files by numeric chunk.
+    pub fn tables(&self) -> Vec<(&str, Vec<&str>)> {
+        let mut groups = BTreeMap::new();
+        for (step, name) in &self.files {
+            if let Step::Data(db, table, _) = step {
+                groups
+                    .entry((db.as_str(), table))
+                    .or_insert_with(Vec::new)
+                    .push(name.as_str());
+            }
+        }
+        groups
+            .into_iter()
+            .map(|((db, _), files)| (db, files))
+            .collect()
     }
 
     pub fn describe(&self) {

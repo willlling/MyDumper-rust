@@ -1,0 +1,12 @@
+items	id	int	NO	PRI
+items	name	varchar(80)	NO	-
+notes	id	int	NO	PRI
+notes	body	varchar(80)	YES	-
+3
+1	tea
+2	coffee
+3	milk
+3
+1	NULL
+2	E88CB6F09F8CB1
+3	6127625C630A

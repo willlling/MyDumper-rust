@@ -3,3 +3,7 @@ name = "myloader-rs"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[dependencies]
+flate2 = "1"
+zstd = "0.13"
