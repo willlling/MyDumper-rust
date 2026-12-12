@@ -237,8 +237,70 @@ check the reported stage/file, exit status, login settings and server logs.
 After a worker reports failure, workers stop starting files and wait for
 in-flight clients. Earlier changes may persist, including part of the failing
 file. Discard the instance and retry on another fresh one.
-There is no rollback, resume, dependency sorting, deferred
+The login-path mode has no rollback, resume, dependency sorting, deferred
 indexing, cross-file session state or SQL sandbox.
+
+## Resume native InnoDB data chunks
+
+Use one **trusted, immutable, complete** uncompressed native v1 dump from
+`mydumper-rs`. Keep the source offline during restore if desired. Never
+splice files from a new export into an old snapshot. An interrupted export
+needs a fresh full export. SHA-256 detects changes but cannot establish
+provenance. Review the SHOW CREATE statements before executing them.
+
+Start with a fresh, exclusive, standalone MySQL 8 target on loopback
+(TCP without TLS). Use a private directory outside the dump for a new
+receipt. Configure the target account with direct SHOW DATABASES for
+inventory visibility (global SELECT also works) and CREATE, SELECT and
+INSERT on the dump database and `_myloader_rs_v1`. Escape underscores
+in database grant patterns. Avoid partial revokes, filtered metadata,
+replication and any other clients that can modify data, grants or DDL.
+The advisory lock only coordinates these resumable sessions. Keep the
+target isolated even between attempts. Hidden triggers, deliberate state
+forgery and same-count row changes are outside the checks.
+
+```bash
+set +x
+read -r -p 'Target user: ' MYLOADER_USER
+read -rs -p 'Target password: ' MYLOADER_PASSWORD
+export MYLOADER_USER MYLOADER_PASSWORD
+cargo run --locked -- backup --execute --port 3307 --resumable ./restore.receipt
+# On interruption during data loading, including an unknown COMMIT outcome
+cargo run --locked -- backup --execute --port 3307 --resume ./restore.receipt
+unset MYLOADER_USER MYLOADER_PASSWORD
+```
+
+* Both commands hold a named lock on one Rust driver connection until
+  disconnect. Startup requires an empty instance. DDL commits separately.
+  Only after all schemas are ready does the loader record a random task
+  identifier and binding in ledger row zero and sync the local receipt.
+* Resume verifies the receipt, server UUID, exact manifest, database and
+  InnoDB table inventory, SHOW CREATE definitions (except the moving
+  AUTO_INCREMENT counter), visible triggers, ordered ledger prefix and
+  full row counts. It can take time to count large tables. A completed
+  run accepts another matching resume and skips every committed chunk.
+* One transaction contains a chunk's single-row native INSERTs and its
+  `_myloader_rs_v1.chunks` entry. The ledger stores sequence, filename,
+  SHA-256 and row count. Sequence follows actual plan order, including
+  sparse range filenames. The loader rehashes the bytes it executes.
+  Size chunks for memory (one whole file), packet and transaction limits.
+  No threads, login paths, legacy files, arbitrary data SQL, semicolons
+  inside DDL or incremental restore are supported in this mode.
+* Keep the ledger and receipt, including after success, until validation
+  is complete. No automatic cleanup occurs. A missing or incomplete
+  receipt, interrupted DDL, changed input or uncertain target integrity
+  requires investigation. Discard the disposable target and restart on a
+  fresh instance with a new receipt if readiness cannot be established.
+  Never edit progress or reuse a target after removing the ledger.
+
+Run `cargo build --locked` then `python3 tests/resume.py` as a non-root
+user with MySQL 8 `mysqld` and `mysql` on PATH. The test creates temporary
+servers under target and relays MySQL packets to interrupt DDL, a second
+chunk, COMMIT before delivery and the server's OK before client receipt.
+For the seven-row bag the expected committed chunks/rows are 1/2, 1/2
+and 2/4 after the three data failures. Repeated resume yields six ledger
+entries across two tables, with two NULLs, three hex 61 and two hex 62
+in the bag and primary keys 1 and 999999 in the other table.
 
 ## Check locally
 

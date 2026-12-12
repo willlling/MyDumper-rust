@@ -1,4 +1,5 @@
 use myloader_rs as plan;
+mod resume;
 
 use plan::Plan;
 use std::{
@@ -13,8 +14,10 @@ use std::{
 
 const HELP: &str =
     "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
+       myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT
+Native resume uses MYLOADER_USER and MYLOADER_PASSWORD on an exclusive target.
 Default: validate filenames and print the plan offline.
-Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
+Start only on an empty, disposable MySQL 8 instance at 127.0.0.1. Trusted SQL only.";
 
 struct Target<'a> {
     port: u16,
@@ -154,6 +157,19 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     if dir.starts_with('-') {
         return Err(HELP.into());
+    }
+    if let [execute, p, port, mode, receipt] = opts {
+        if execute == "--execute"
+            && p == "--port"
+            && matches!(mode.as_str(), "--resumable" | "--resume")
+        {
+            let port = port
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or("invalid TCP port")?;
+            return resume::restore(Path::new(dir), port, Path::new(receipt), mode == "--resume");
+        }
     }
     let (opts, threads) = match opts {
         [rest @ .., flag, n] if flag == "--threads" => (

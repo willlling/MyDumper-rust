@@ -1,0 +1,17 @@
+name: Native restore faults
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  resume:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - name: Install MySQL 8 binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client-8.0 mysql-server-core-8.0
+      - name: Disconnect during real MySQL transactions
+        run: python3 tests/resume.py
