@@ -14,7 +14,7 @@ use std::{
 mod batch;
 
 const HELP: &str =
-    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME [--batch-native]] [--threads 1..32]
+    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
 Default: validate filenames and print the plan offline.
 Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
 
@@ -224,8 +224,16 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
-        Ok(()) => ExitCode::SUCCESS,
+    let args: Vec<_> = env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => {
+            if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {
+                println!("\nOptional for trusted native InnoDB dumps on an exclusive target:\n\
+                    myloader-rs DIRECTORY --execute --port PORT --login-path NAME --batch-native [--threads 1..32]\n\
+                    Each batch commits independently. Discard the target on failure. No resume.");
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
