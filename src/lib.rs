@@ -67,17 +67,31 @@ fn parse(name: &str) -> Option<Step> {
 
 impl Plan {
     pub fn seal(dir: &Path, written: usize) -> io::Result<()> {
+        Self::write_pending_manifest(dir, written, None)?;
+        fs::remove_file(dir.join("dump.partial"))
+    }
+
+    /// Check and sync the canonical manifest. The caller removes dump.partial
+    /// only after all output directory entries have been persisted.
+    pub fn write_pending_manifest(
+        dir: &Path,
+        written: usize,
+        expected: Option<&[u8]>,
+    ) -> io::Result<()> {
         let plan = Self::inventory(dir, true).map_err(io::Error::other)?;
         if !plan.native || plan.files.len() != written {
             return Err(io::Error::other("unexpected output inventory"));
         }
         plan.validate_streams(dir)?;
         let bytes = plan.manifest(dir)?;
+        if expected.is_some_and(|target| target != bytes) {
+            return Err(io::Error::other(
+                "reconstructed manifest or SHA-256 mismatch",
+            ));
+        }
         let mut file = fs::File::create_new(dir.join(MANIFEST))?;
         file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::remove_file(dir.join("dump.partial"))
+        file.sync_all()
     }
 
     pub fn scan(dir: &Path) -> Result<Self, String> {
