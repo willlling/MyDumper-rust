@@ -12,3 +12,18 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo run --locked -- fixtures/shop --dry-run
+
+  mysql8:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - name: Install client, compression tools and pinned MyDumper
+        run: |
+          curl -fLsS --retry 3 https://github.com/mydumper/mydumper/releases/download/v1.0.19-1/mydumper_1.0.19-1.noble_amd64.deb -o mydumper.deb
+          echo '067ac512ae2db2a888e8cc9755adfb817976d041f0daee3d480e1f7002dd4fba  mydumper.deb' | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y mysql-client-8.0 zstd ./mydumper.deb
+      - name: Restore into disposable MySQL 8 containers
+        run: bash tests/mysql8.sh
