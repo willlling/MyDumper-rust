@@ -283,7 +283,8 @@ unset MYLOADER_USER MYLOADER_PASSWORD
   `_myloader_rs_v1.chunks` entry. The ledger stores sequence, filename,
   SHA-256 and row count. Sequence follows actual plan order, including
   sparse range filenames. The loader rehashes the bytes it executes.
-  Size chunks for memory (one whole file), packet and transaction limits.
+  Size chunks for memory (one table definition and one whole chunk),
+  packet and transaction limits.
   No threads, login paths, legacy files, arbitrary data SQL, semicolons
   inside DDL or incremental restore are supported in this mode.
 * Keep the ledger and receipt, including after success, until validation
@@ -292,6 +293,28 @@ unset MYLOADER_USER MYLOADER_PASSWORD
   requires investigation. Discard the disposable target and restart on a
   fresh instance with a new receipt if readiness cannot be established.
   Never edit progress or reuse a target after removing the ledger.
+
+### UTC temporal files in resumable mode
+
+The uncompressed reader accepts native DATE, DATETIME, TIME and TIMESTAMP
+tables alongside ordinary tables. After the SQL mode line, temporal files
+require exactly `SET SESSION time_zone='+00:00';` and temporal schema files
+also require `SET SESSION explicit_defaults_for_timestamp=1;` immediately
+after it. Ordinary files keep their original header. Each invocation sets
+both options on the locked session before DDL, fingerprinting and inserts.
+Only TIMESTAMP instants undergo timezone conversion. Keep civil DATETIME
+and DATE values and signed TIME durations in their original representation.
+
+Before connecting, the reader checks headers, native row syntax and the
+temporal column order, types and precision against canonical SHOW CREATE.
+Temporal literals require valid dates and clock ranges, exact fractional
+widths (0–6), and UTC TIMESTAMP seconds from 1970-01-01 00:00:01 through
+2038-01-19 03:14:07. Fixed temporal defaults and matching CURRENT_TIMESTAMP
+defaults or automatic updates are supported. Zero dates, offsets in values
+and expressions in rows are rejected. This extra pass reads all chunks,
+including committed ones. It cannot predict SQL errors such as duplicate
+keys or incompatible server settings. Those retain the DDL and chunk
+failure semantics above. This reader does not add temporal export.
 
 Run `cargo build --locked` then `python3 tests/resume.py` as a non-root
 user with MySQL 8 `mysqld` and `mysql` on PATH. The test creates temporary

@@ -1,5 +1,6 @@
 """Run after cargo build --locked. Only launches private, disposable MySQL 8 servers."""
 import contextlib
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -31,10 +32,10 @@ def sql(port, query):
 
 
 @contextlib.contextmanager
-def server(data):
+def server(data, zone="+00:00"):
     with listener() as sock:
         port = sock.getsockname()[1]
-    args = ["mysqld", "--no-defaults", f"--datadir={data}", "--mysqlx=OFF",
+    args = ["mysqld", "--no-defaults", f"--datadir={data}", f"--default-time-zone={zone}", "--mysqlx=OFF",
             f"--port={port}", "--bind-address=127.0.0.1", "--socket=local.sock",
             "--secure-file-priv=NULL", "--log-error=server.log"]
     init = data.parent / "init.sql"
@@ -202,6 +203,115 @@ def test():
         assert sql(port, LEDGER) == ledger
 
 
+MODE = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';\n"
+UTC = "SET SESSION time_zone='+00:00';\n"
+EXPLICIT = "SET SESSION explicit_defaults_for_timestamp=1;\n"
+
+
+def snapshot(port):
+    return sql(port, UTC + """SHOW CREATE TABLE demo.a;
+        SHOW CREATE TABLE demo.bag;
+        SELECT * FROM demo.a;
+        SELECT *, UNIX_TIMESTAMP(ts), UNIX_TIMESTAMP(u), MICROSECOND(dt), TIME_TO_SEC(span)
+        FROM demo.bag ORDER BY d;
+        START TRANSACTION;
+        SET timestamp=1700000000;
+        INSERT INTO demo.bag(d) VALUES ('2025-01-01');
+        SELECT UNIX_TIMESTAMP(ts),UNIX_TIMESTAMP(u) FROM demo.bag WHERE d='2025-01-01';
+        SET timestamp=1700000001;
+        UPDATE demo.bag SET d='2025-01-02' WHERE d='2025-01-01';
+        SELECT UNIX_TIMESTAMP(ts),UNIX_TIMESTAMP(u) FROM demo.bag WHERE d='2025-01-02';
+        ROLLBACK""")
+
+
+def temporal_files(port):
+    # Build the native format independently of the exporter on this branch.
+    def ddl(obj):
+        return sql(port, MODE + UTC + "SHOW CREATE " + obj).split("\t", 1)[1].replace("\\n", "\n") + ";\n"
+
+    files = {
+        "demo-schema-create": ddl("DATABASE demo"),
+        "demo.a-schema": ddl("TABLE demo.a"),
+        "demo.bag-schema": UTC + EXPLICIT + ddl("TABLE demo.bag"),
+        "demo.a.00000": "INSERT INTO `a` (`n`) VALUES (1);\n",
+    }
+    rows = sql(port, UTC + "SELECT QUOTE(d),QUOTE(dt),QUOTE(span),QUOTE(ts),QUOTE(u) FROM demo.bag")
+    for idx, row in enumerate(rows.splitlines()):
+        name = f"demo.bag.{idx // 2:05d}"
+        files.setdefault(name, UTC)
+        files[name] += "INSERT INTO `bag` (`d`,`dt`,`span`,`ts`,`u`) VALUES (" + row.replace("\t", ",") + ");\n"
+    return files
+
+
+def seal(files):
+    manifest = ["mydumper-rs v1 sha256"]
+    for stem, body in files.items():
+        path = work / "dump" / (stem + ".native.sql")
+        data = (MODE + body).encode()
+        path.write_bytes(data)
+        manifest.append(f"{hashlib.sha256(data).hexdigest()} {len(data)} {path.name}")
+    manifest.append(f"complete {len(files)}")
+    (work / "dump" / "mydumper-rs.manifest").write_text("\n".join(manifest) + "\n")
+
+
+def temporal_test():
+    (work / "dump").mkdir()
+    with server(work / "source", "+09:00") as port:
+        assert sql(port, "SELECT @@time_zone") == "+09:00"
+        sql(port, """CREATE DATABASE demo;
+            CREATE TABLE demo.a(n INT) ENGINE=InnoDB;
+            INSERT INTO demo.a VALUES (1);
+            CREATE TABLE demo.bag(d DATE,dt DATETIME(6),span TIME(6),
+              ts TIMESTAMP(6) NULL DEFAULT '2019-05-06 08:00:00.000001',
+              u TIMESTAMP(6) NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
+            ) ENGINE=InnoDB;
+            INSERT INTO demo.bag VALUES
+              ('2024-02-29','1968-01-01 00:00:00.654321','-125:45:01.123456',
+               '2024-03-01 00:00:00.123456','2023-04-01 00:00:00.000001'),
+              (NULL,NULL,NULL,NULL,NULL),
+              ('2023-01-01','1990-02-28 23:59:59.123456','36:00:00.000001',
+               '2000-01-01 00:00:00.000009',NULL)""")
+        expected = snapshot(port)
+        assert "1709218800.123456" in expected and "1700000001.000000" in expected
+        files = temporal_files(port)
+    with server(work / "target", "-07:00") as port:
+        account(port)
+        assert sql(port, "SELECT @@time_zone") == "-07:00"
+        for name, old, new in [
+                ("demo.bag-schema", EXPLICIT, ""),
+                ("demo.bag-schema", UTC + EXPLICIT, ""),
+                ("demo.bag-schema", "2019-05-05", "2019-02-29"),
+                ("demo.bag.00001", UTC, ""),
+                ("demo.bag.00001", UTC, UTC + UTC),
+                ("demo.bag.00001", "+00:00", "-07:00"),
+                ("demo.bag.00001", "2023-01-01", "2023-02-29"),
+                ("demo.bag.00001", ".000009", ".0000099"),
+                ("demo.bag.00001", "'2023-01-01'", "CURRENT_DATE"),
+                ("demo.bag.00001", "'2023-01-01'", "'2023-01-01'); COMMIT; --"),
+                ("demo.bag.00000", "-125:", "-839:"),
+                ("demo.a.00000", "INSERT", UTC + "INSERT")]:
+            assert old in files[name], (name, old)
+            seal({**files, name: files[name].replace(old, new)})
+            reject(command(port, "--resumable"), "native preflight:")
+            assert not (work / "receipt").exists()
+            assert sql(port, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name IN ('demo','_myloader_rs_v1')") == "0"
+        seal(files)
+        for fault, n in [("mid", 0), ("before", 0), ("after", 2)]:
+            disconnect(port, fault)
+            assert int(sql(port, "SELECT COUNT(*) FROM demo.bag")) == n
+            assert len(sql(port, LEDGER).splitlines()) == 1 + n // 2
+            print("temporal", fault, n, sql(port, LEDGER))
+        for _ in range(3):
+            sp.run(command(port), env=ENV, check=True)
+            assert snapshot(port) == expected
+            assert len(sql(port, LEDGER).splitlines()) == 3
+        print(expected)
+
+
 with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
     work = Path(directory)
     test()
+
+with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
+    work = Path(directory)
+    temporal_test()

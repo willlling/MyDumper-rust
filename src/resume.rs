@@ -5,6 +5,9 @@ use mysql::{prelude::Queryable, Conn, OptsBuilder, TxOpts};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, io::Write, path::Path};
 
+mod temporal;
+use temporal::{Layout, EXPLICIT, UTC};
+
 const STATE: &str = "_myloader_rs_v1";
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 const LEDGER: &str = "CREATE TABLE _myloader_rs_v1.chunks (
@@ -80,13 +83,25 @@ impl<'a> Backup<'a> {
         Ok(text)
     }
 
-    fn initialize(&self, c: &mut Conn, plan: &Plan) -> Result<()> {
+    // Validate every file before connecting. At execution read() binds each
+    // file to these exact bytes again, including all session directives.
+    fn preflight(&self, plan: &Plan) -> Result<()> {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for &name in &self.chunks {
+            groups
+                .entry(name.split('.').nth(1).unwrap())
+                .or_default()
+                .push(name);
+        }
         let db = self.db;
         for (name, schema) in plan.schemas() {
             let text = self.read(name)?;
-            let ddl = &text[MODE.len() + 1..text.len() - 2];
+            let body = &text[MODE.len() + 1..text.len() - 2];
+            let header = format!("{UTC}\n{EXPLICIT}\n");
+            let ddl = body.strip_prefix(&header).unwrap_or(body);
             let prefix = match schema {
-                None => format!("CREATE DATABASE `{db}` "),
+                None if ddl == body => format!("CREATE DATABASE `{db}` "),
+                None => return Err("unexpected database header".into()),
                 Some(_) => {
                     let t = name.split_once('.').unwrap().1.split('-').next().unwrap();
                     format!("CREATE TABLE `{t}` (\n")
@@ -98,6 +113,44 @@ impl<'a> Backup<'a> {
             {
                 return Err(format!("unsupported native DDL: {name}"));
             }
+            if schema.is_some() {
+                let table = name.split_once('.').unwrap().1.split('-').next().unwrap();
+                let layout = Layout::parse(table, ddl)
+                    .ok_or_else(|| format!("invalid native columns: {name}"))?;
+                if layout.temporal != (ddl != body) {
+                    return Err(format!("invalid UTC schema header: {name}"));
+                }
+                for chunk in groups.remove(table).unwrap_or_default() {
+                    let text = self.read(chunk)?;
+                    let mut lines = text[MODE.len() + 1..].split_terminator('\n').peekable();
+                    if layout.temporal && lines.next() != Some(UTC) {
+                        return Err(format!("invalid UTC chunk header: {chunk}"));
+                    }
+                    if lines.peek().is_none()
+                        || !lines.all(|line| {
+                            if layout.temporal {
+                                layout.row(line)
+                            } else {
+                                insert(line, table)
+                            }
+                        })
+                    {
+                        return Err(format!("invalid native row: {chunk}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn initialize(&self, c: &mut Conn, plan: &Plan) -> Result<()> {
+        let db = self.db;
+        for (name, schema) in plan.schemas() {
+            let text = self.read(name)?;
+            let body = &text[MODE.len() + 1..text.len() - 2];
+            let ddl = body
+                .strip_prefix(&format!("{UTC}\n{EXPLICIT}\n"))
+                .unwrap_or(body);
             // Single prepared SHOW CREATE output from the trusted exporter.
             sql(c.exec_drop(ddl, ()))?;
             if schema.is_none() {
@@ -111,13 +164,11 @@ impl<'a> Backup<'a> {
     fn apply(&self, c: &mut Conn, index: usize) -> Result<()> {
         let name = self.chunks[index];
         let text = self.read(name)?;
-        let table = name.split('.').nth(1).unwrap();
+        let body = &text[MODE.len() + 1..];
+        let rows = body.strip_prefix(&format!("{UTC}\n")).unwrap_or(body);
         let mut tx = sql(c.start_transaction(TxOpts::default()))?;
         let mut n = 0u64;
-        for line in text.lines().skip(1) {
-            if !insert(line, table) {
-                return Err(format!("unsupported native INSERT: {name}"));
-            }
+        for line in rows.split_terminator('\n') {
             sql(tx.query_drop(line))?;
             if tx.affected_rows() != 1 || tx.warnings() != 0 {
                 return Err(format!("unexpected INSERT result: {name}"));
@@ -279,6 +330,8 @@ fn validate(c: &mut Conn, b: &Backup, plan: &Plan, receipt: &Path, binding: &str
 pub fn restore(dir: &Path, port: u16, receipt: &Path, resume: bool) -> Result<()> {
     let plan = Plan::scan(dir)?;
     let b = Backup::new(dir, &plan)?;
+    b.preflight(&plan)
+        .map_err(|e| format!("native preflight: {e}"))?;
     let opts = OptsBuilder::new()
         .ip_or_hostname(Some("127.0.0.1"))
         .tcp_port(port)
@@ -309,6 +362,10 @@ pub fn restore(dir: &Path, port: u16, receipt: &Path, resume: bool) -> Result<()
     sql(c.query_drop("SET SESSION autocommit=1, completion_type=0, sql_quote_show_create=1"))?;
     sql(c.query_drop("SET NAMES utf8mb4"))?;
     sql(c.query_drop(MODE))?;
+    // The lock, DDL, SHOW CREATE and transactions share this one session.
+    // Reapply both directives on every invocation, even a completed resume.
+    sql(c.query_drop(UTC))?;
+    sql(c.query_drop(EXPLICIT))?;
     if !resume {
         if !databases(&mut c)?.is_empty() {
             return Err("requires empty target".into());
