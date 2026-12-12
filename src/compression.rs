@@ -72,7 +72,12 @@ impl<W: Write> Write for Stream<W> {
 }
 
 pub fn input(path: &Path) -> io::Result<Box<dyn Read>> {
-    let mut file = BufReader::new(File::open(path)?);
+    decode(path, File::open(path)?)
+}
+
+// Allow callers to hash the stored bytes underneath the same decoder.
+pub fn decode<'a>(path: &Path, source: impl Read + 'a) -> io::Result<Box<dyn Read + 'a>> {
+    let mut file = BufReader::new(source);
     Ok(match path.extension().and_then(|s| s.to_str()) {
         Some("gz") => Box::new(MultiGzDecoder::new(file)),
         Some("zst") => {
