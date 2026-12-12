@@ -1,9 +1,14 @@
 //! Serial native restore. One unpooled session owns both the advisory lock
 //! and every transaction. Losing it always terminates this invocation.
-use myloader_rs::{identifier, Plan};
+use myloader_rs::{compression, identifier, Plan};
 use mysql::{prelude::Queryable, Conn, OptsBuilder, TxOpts};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, env, fs, io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::Path,
+};
 
 mod temporal;
 use temporal::{Layout, EXPLICIT, UTC};
@@ -21,6 +26,22 @@ fn sql<T>(r: mysql::Result<T>) -> Result<T> {
 }
 fn hash(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+// MySQL's absolute packet ceiling, applied per decoded statement.
+const MAX_SQL: u64 = 1 << 30;
+
+struct Stored {
+    file: fs::File,
+    hash: Sha256,
+}
+
+impl Read for Stored {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
 }
 
 struct Backup<'a> {
@@ -47,9 +68,6 @@ impl<'a> Backup<'a> {
                 Some((parts.nth(1)?, digest))
             })
             .collect();
-        if files.keys().any(|name| !name.ends_with(".native.sql")) {
-            return Err("resume requires uncompressed native files".into());
-        }
         let mut databases = plan.schemas().filter(|(_, db)| db.is_none());
         let db = databases.next().unwrap().0.split('-').next().unwrap();
         if databases.next().is_some() || db.eq_ignore_ascii_case(STATE) {
@@ -68,37 +86,69 @@ impl<'a> Backup<'a> {
         })
     }
 
-    fn read(&self, name: &str) -> Result<String> {
-        let bytes = fs::read(self.dir.join(name)).map_err(|e| e.to_string())?;
-        if hash(&bytes) != self.files[name] {
-            return Err(format!("input changed: {name}"));
-        }
-        let text = String::from_utf8(bytes).map_err(|_| "invalid native UTF-8")?;
-        if text.len() <= MODE.len() + 3
-            || !text.starts_with(&format!("{MODE}\n"))
-            || !text.ends_with(";\n")
-        {
+    // Plan already checked every file. Recheck this exact stream before
+    // executing DDL or recording a chunk within its still-open transaction.
+    fn verified<T>(
+        &self,
+        name: &str,
+        consume: impl FnOnce(&mut dyn BufRead) -> Result<T>,
+    ) -> Result<T> {
+        let path = self.dir.join(name);
+        let failure = |e| format!("{name}: stream failed: {e}");
+        let mut stored = Stored {
+            file: fs::File::open(&path).map_err(failure)?,
+            hash: Sha256::new(),
+        };
+        let mut reader = BufReader::new(compression::decode(&path, &mut stored).map_err(failure)?);
+        let mut header = String::new();
+        reader
+            .by_ref()
+            .take(MODE.len() as u64 + 1)
+            .read_line(&mut header)
+            .map_err(failure)?;
+        if header != format!("{MODE}\n") {
             return Err(format!("invalid native framing: {name}"));
         }
-        Ok(text)
+        let value = consume(&mut reader)?;
+        if !reader.fill_buf().map_err(failure)?.is_empty() {
+            return Err(format!("unconsumed SQL: {name}"));
+        }
+        drop(reader);
+        if hex::encode(stored.hash.finalize()) != self.files[name] {
+            return Err(format!("input changed: {name}"));
+        }
+        Ok(value)
     }
 
-    // Validate every file before connecting. At execution read() binds each
-    // file to these exact bytes again, including all session directives.
-    fn preflight(&self, plan: &Plan) -> Result<()> {
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for &name in &self.chunks {
-            groups
-                .entry(name.split('.').nth(1).unwrap())
-                .or_default()
-                .push(name);
-        }
+    fn schema(&self, name: &str) -> Result<String> {
+        self.verified(name, |reader| {
+            let mut text = String::new();
+            reader
+                .take(MAX_SQL + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("{name}: {e}"))?;
+            if text.len() as u64 > MAX_SQL || !text.ends_with(";\n") {
+                return Err(format!("invalid native framing: {name}"));
+            }
+            text.truncate(text.len() - 2);
+            Ok(text)
+        })
+    }
+
+    // Rebuild one layout at a time from verified DDL. Never send a changed
+    // row to MySQL without checking its grammar, even inside a transaction.
+    fn walk(
+        &self,
+        plan: &Plan,
+        start: usize,
+        mut visit: impl FnMut(usize, &Layout) -> Result<()>,
+    ) -> Result<()> {
+        let mut index = start;
         let db = self.db;
         for (name, schema) in plan.schemas() {
-            let text = self.read(name)?;
-            let body = &text[MODE.len() + 1..text.len() - 2];
+            let body = self.schema(name)?;
             let header = format!("{UTC}\n{EXPLICIT}\n");
-            let ddl = body.strip_prefix(&header).unwrap_or(body);
+            let ddl = body.strip_prefix(&header).unwrap_or(&body);
             let prefix = match schema {
                 None if ddl == body => format!("CREATE DATABASE `{db}` "),
                 None => return Err("unexpected database header".into()),
@@ -120,25 +170,19 @@ impl<'a> Backup<'a> {
                 if layout.temporal != (ddl != body) {
                     return Err(format!("invalid UTC schema header: {name}"));
                 }
-                for chunk in groups.remove(table).unwrap_or_default() {
-                    let text = self.read(chunk)?;
-                    let mut lines = text[MODE.len() + 1..].split_terminator('\n').peekable();
-                    if layout.temporal && lines.next() != Some(UTC) {
-                        return Err(format!("invalid UTC chunk header: {chunk}"));
-                    }
-                    if lines.peek().is_none()
-                        || !lines.all(|line| {
-                            if layout.temporal {
-                                layout.row(line)
-                            } else {
-                                insert(line, table)
-                            }
-                        })
-                    {
-                        return Err(format!("invalid native row: {chunk}"));
-                    }
+                // Plan orders schemas and data by the same database/table key.
+                while self
+                    .chunks
+                    .get(index)
+                    .is_some_and(|chunk| chunk.split('.').nth(1) == Some(table))
+                {
+                    visit(index, &layout)?;
+                    index += 1;
                 }
             }
+        }
+        if index != self.chunks.len() {
+            return Err("missing chunk layout".into());
         }
         Ok(())
     }
@@ -146,11 +190,10 @@ impl<'a> Backup<'a> {
     fn initialize(&self, c: &mut Conn, plan: &Plan) -> Result<()> {
         let db = self.db;
         for (name, schema) in plan.schemas() {
-            let text = self.read(name)?;
-            let body = &text[MODE.len() + 1..text.len() - 2];
+            let body = self.schema(name)?;
             let ddl = body
                 .strip_prefix(&format!("{UTC}\n{EXPLICIT}\n"))
-                .unwrap_or(body);
+                .unwrap_or(&body);
             // Single prepared SHOW CREATE output from the trusted exporter.
             sql(c.exec_drop(ddl, ()))?;
             if schema.is_none() {
@@ -161,23 +204,68 @@ impl<'a> Backup<'a> {
         sql(c.query_drop(LEDGER))
     }
 
-    fn apply(&self, c: &mut Conn, index: usize) -> Result<()> {
+    fn rows(
+        &self,
+        index: usize,
+        layout: &Layout,
+        mut consume: impl FnMut(&str) -> Result<()>,
+    ) -> Result<u64> {
         let name = self.chunks[index];
-        let text = self.read(name)?;
-        let body = &text[MODE.len() + 1..];
-        let rows = body.strip_prefix(&format!("{UTC}\n")).unwrap_or(body);
+        let table = name.split('.').nth(1).unwrap();
+        self.verified(name, |reader| {
+            let mut n = 0u64;
+            let mut line = String::new();
+            let failure = |e| format!("{name}: stream failed: {e}");
+            if layout.temporal {
+                reader
+                    .take(UTC.len() as u64 + 1)
+                    .read_line(&mut line)
+                    .map_err(failure)?;
+                if line.strip_suffix('\n') != Some(UTC) {
+                    return Err(format!("invalid UTC chunk header: {name}"));
+                }
+            }
+            loop {
+                line.clear();
+                let size = reader
+                    .take(MAX_SQL + 1)
+                    .read_line(&mut line)
+                    .map_err(failure)?;
+                if size == 0 {
+                    break;
+                }
+                let line = line
+                    .strip_suffix('\n')
+                    .ok_or_else(|| format!("invalid native framing: {name}"))?;
+                if size as u64 > MAX_SQL
+                    || !(if layout.temporal {
+                        layout.row(line)
+                    } else {
+                        insert(line, table)
+                    })
+                {
+                    return Err(format!("invalid native row: {name}"));
+                }
+                consume(line)?;
+                n += 1;
+            }
+            if n == 0 {
+                return Err(format!("empty chunk: {name}"));
+            }
+            Ok(n)
+        })
+    }
+
+    fn apply(&self, c: &mut Conn, index: usize, layout: &Layout) -> Result<()> {
+        let name = self.chunks[index];
         let mut tx = sql(c.start_transaction(TxOpts::default()))?;
-        let mut n = 0u64;
-        for line in rows.split_terminator('\n') {
+        let n = self.rows(index, layout, |line| {
             sql(tx.query_drop(line))?;
             if tx.affected_rows() != 1 || tx.warnings() != 0 {
                 return Err(format!("unexpected INSERT result: {name}"));
             }
-            n += 1;
-        }
-        if n == 0 {
-            return Err(format!("empty chunk: {name}"));
-        }
+            Ok(())
+        })?;
         sql(tx.exec_drop(
             "INSERT INTO _myloader_rs_v1.chunks VALUES (?,?,?,?)",
             (index + 1, name, self.files[name], n),
@@ -330,8 +418,10 @@ fn validate(c: &mut Conn, b: &Backup, plan: &Plan, receipt: &Path, binding: &str
 pub fn restore(dir: &Path, port: u16, receipt: &Path, resume: bool) -> Result<()> {
     let plan = Plan::scan(dir)?;
     let b = Backup::new(dir, &plan)?;
-    b.preflight(&plan)
-        .map_err(|e| format!("native preflight: {e}"))?;
+    b.walk(&plan, 0, |index, layout| {
+        b.rows(index, layout, |_| Ok(())).map(|_| ())
+    })
+    .map_err(|e| format!("native preflight: {e}"))?;
     let opts = OptsBuilder::new()
         .ip_or_hostname(Some("127.0.0.1"))
         .tcp_port(port)
@@ -396,9 +486,7 @@ pub fn restore(dir: &Path, port: u16, receipt: &Path, resume: bool) -> Result<()
     let binding = fingerprint(&mut c, &b, &plan, &uuid)?;
     let done = validate(&mut c, &b, &plan, receipt, &binding)?;
     sql(c.query_drop(format!("USE `{}`", b.db)))?;
-    for index in done..b.chunks.len() {
-        b.apply(&mut c, index)?;
-    }
+    b.walk(&plan, done, |index, layout| b.apply(&mut c, index, layout))?;
     println!(
         "complete: {} chunks ({done} already committed)",
         b.chunks.len()

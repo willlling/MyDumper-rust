@@ -94,9 +94,9 @@ from 1970-01-01 00:00:01 through 2038-01-19 03:14:07 UTC and TIME within
 ±838:59:59. Zero or incomplete dates, invalid calendar dates and unsupported
 default expressions abort export, including invalid defaults on empty tables.
 Values already normalized by MySQL before backup cannot be recovered.
-Use the ordinary streaming loader for temporal dumps. Consumers that
-only understand the old one-line session header must reject these tables
-until they can apply UTC in every DDL and data session.
+Both the streaming loader and [resumable restore](#resume-native-innodb-data-chunks)
+support temporal dumps. Consumers that only understand the old one-line session
+header must reject these tables until they can apply UTC in every DDL and data session.
 
 The existing MySQL 8 CI job runs `tests/temporal.sh` via `tests/mysql8.sh`.
 It compares UTC SHOW CREATE, every row, Unix timestamps, microseconds and
@@ -301,8 +301,12 @@ indexing, cross-file session state or SQL sandbox.
 
 ## Resume native InnoDB data chunks
 
-Use one **trusted, immutable, complete** uncompressed native v1 dump from
-`mydumper-rs`. Keep the source offline during restore if desired. Never
+Use one **trusted, immutable, complete** native v1 dump from
+`mydumper-rs`. Plain `.native.sql`, gzip `.native.sql.gz` and zstd
+`.native.sql.zst` use the same commands below. Leave filenames and stored
+bytes intact, including for completed chunks. Recompression changes the
+manifest binding even when the decoded SQL is identical.
+Keep the source offline during restore if desired. Never
 splice files from a new export into an old snapshot. An interrupted export
 needs a fresh full export. SHA-256 detects changes but cannot establish
 provenance. Review the SHOW CREATE statements before executing them.
@@ -323,12 +327,16 @@ set +x
 read -r -p 'Target user: ' MYLOADER_USER
 read -rs -p 'Target password: ' MYLOADER_PASSWORD
 export MYLOADER_USER MYLOADER_PASSWORD
-cargo run --locked -- backup --execute --port 3307 --resumable ./restore.receipt
+cargo run --locked -- backup-zst --execute --port 3307 --resumable ./restore.receipt
 # On interruption during data loading, including an unknown COMMIT outcome
-cargo run --locked -- backup --execute --port 3307 --resume ./restore.receipt
+cargo run --locked -- backup-zst --execute --port 3307 --resume ./restore.receipt
 unset MYLOADER_USER MYLOADER_PASSWORD
 ```
 
+* Before connecting, both commands verify the entire inventory against
+  the manifest and read every decoded stream to EOF. During setup the
+  loader rechecks each DDL stream and its stored SHA-256 before executing
+  that statement. A failure here can leave earlier DDL in place.
 * Both commands hold a named lock on one Rust driver connection until
   disconnect. Startup requires an empty instance. DDL commits separately.
   Only after all schemas are ready does the loader record a random task
@@ -341,11 +349,19 @@ unset MYLOADER_USER MYLOADER_PASSWORD
 * One transaction contains a chunk's single-row native INSERTs and its
   `_myloader_rs_v1.chunks` entry. The ledger stores sequence, filename,
   SHA-256 and row count. Sequence follows actual plan order, including
-  sparse range filenames. The loader rehashes the bytes it executes.
-  Size chunks for memory (one table definition and one whole chunk),
-  packet and transaction limits.
-  No threads, login paths, legacy files, arbitrary data SQL, semicolons
-  inside DDL or incremental restore are supported in this mode.
+  sparse range filenames. The loader hashes stored bytes as it reads,
+  decodes one INSERT at a time and checks EOF, frame trailers and the
+  digest before writing the ledger entry. A bad tail, input mismatch,
+  SQL error (including a duplicate key), warning or unexpected affected
+  row count aborts the chunk. Earlier committed chunks remain durable.
+* No plaintext staging files are created. Size chunks for transaction
+  limits and allow memory for the plan, ledger, decoder, one table
+  definition and the largest statement. Each decoded DDL file or INSERT
+  line is capped at 1 GiB.
+  Driver and server packet limits can be lower. The zstd window limit
+  remains 128 MiB. No batching, threads, login paths, legacy files,
+  arbitrary data SQL, semicolons inside DDL or incremental restore are
+  supported in this mode.
 * Keep the ledger and receipt, including after success, until validation
   is complete. No automatic cleanup occurs. A missing or incomplete
   receipt, interrupted DDL, changed input or uncertain target integrity
@@ -355,7 +371,7 @@ unset MYLOADER_USER MYLOADER_PASSWORD
 
 ### UTC temporal files in resumable mode
 
-The uncompressed reader accepts native DATE, DATETIME, TIME and TIMESTAMP
+The streaming reader accepts native DATE, DATETIME, TIME and TIMESTAMP
 tables alongside ordinary tables. After the SQL mode line, temporal files
 require exactly `SET SESSION time_zone='+00:00';` and temporal schema files
 also require `SET SESSION explicit_defaults_for_timestamp=1;` immediately
@@ -373,7 +389,7 @@ defaults or automatic updates are supported. Zero dates, offsets in values
 and expressions in rows are rejected. This extra pass reads all chunks,
 including committed ones. It cannot predict SQL errors such as duplicate
 keys or incompatible server settings. Those retain the DDL and chunk
-failure semantics above. This reader does not add temporal export.
+failure semantics above.
 
 Run `cargo build --locked` then `python3 tests/resume.py` as a non-root
 user with MySQL 8 `mysqld` and `mysql` on PATH. The test creates temporary
@@ -381,6 +397,15 @@ servers under target. On Linux with restricted host MySQL datadirs, use
 the Docker commands in `.github/workflows/resume.yml`. CI runs the server,
 relay and clients together as an unprivileged user with loopback only.
 Only the two binaries and test script are mounted, all read-only.
+The suite repeats for plain, gzip and zstd. It tests truncated streams
+with updated manifests, duplicate keys, and changes after preflight,
+including extra frames with unchanged SQL. It checks the exact ledger
+prefix and verifies rollback before retrying. For temporal tables it
+builds independent fixtures and tests defaults, automatic updates and
+fractional values across +09:00 and -07:00 servers. CI runs
+`MYDUMPER_TEST_TEMPORAL_EXPORT=1 python3 tests/resume.py`
+to exercise real parallel exports in the temporal recovery tests.
+Malformed header and literal cases still use resealed fixtures.
 The relay intercepts MySQL packets to interrupt DDL, a second
 chunk, COMMIT before delivery and the server's OK before client receipt.
 For the seven-row bag the expected committed chunks/rows are 1/2, 1/2

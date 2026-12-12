@@ -1,5 +1,6 @@
 """Run after cargo build --locked. Only launches private, disposable MySQL 8 servers."""
 import contextlib
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -88,7 +89,7 @@ def packet(sock):
     return header + read(int.from_bytes(header[:3], "little"))
 
 
-def disconnect(port, fault):
+def disconnect(port, fault, change=None):
     # No driver hooks. Relay unencrypted small MySQL packets, then withhold
     # the request or its actual OK response on this connection only.
     with listener() as proxy:
@@ -98,7 +99,10 @@ def disconnect(port, fault):
         with sp.Popen(args, env=ENV, stderr=sp.PIPE, text=True) as loader:
             client, _ = proxy.accept()
             with client, socket.create_connection((HOST, port)) as upstream:
-                commits = 0
+                # Connection starts only after Plan::scan has completed.
+                if change:
+                    change()
+                commits = inserts = 0
                 while True:
                     ready, _, _ = select.select([client, upstream], [], [], 10)
                     assert ready, "relay timeout"
@@ -106,6 +110,14 @@ def disconnect(port, fault):
                         client.sendall(packet(upstream))
                         continue
                     msg = packet(client)
+                    if change and b"INSERT INTO `bag`" in msg:
+                        inserts += 1
+                    if change and msg[4] == 3 and msg.endswith(b"ROLLBACK"):
+                        upstream.sendall(msg)
+                        reply = packet(upstream)
+                        assert reply[4] == 0
+                        client.sendall(reply)
+                        break
                     if fault == "ddl" and b"CREATE TABLE `bag`" in msg:
                         break
                     if fault == "mid" and commits == 1 and b"INSERT INTO `bag`" in msg:
@@ -124,6 +136,11 @@ def disconnect(port, fault):
                     upstream.sendall(msg)
             error = loader.communicate(timeout=10)[1]
             assert loader.returncode == 1, error
+            if change:
+                assert fault in error, error
+                if fault == "input changed":
+                    assert inserts == 2
+                print(f"{fault} rolled back after {inserts} INSERTs")
             if fault in ("before", "after"):
                 assert "unknown commit outcome" in error, error
     for _ in range(100):
@@ -144,8 +161,36 @@ def account(port):
               r"GRANT CREATE,SELECT,INSERT ON `\_myloader\_rs\_v1`.* TO 'loader'@'localhost';")
 
 
-def test():
-    with server(work / "source") as source:
+@contextlib.contextmanager
+def reseal(chunk, data):
+    manifest = chunk.parent / "mydumper-rs.manifest"
+    saved = manifest.read_text()
+    original = chunk.read_bytes()
+
+    def entry(buf):
+        return f"{hashlib.sha256(buf).hexdigest()} {len(buf)} {chunk.name}\n"
+
+    assert entry(original) in saved
+    try:
+        chunk.write_bytes(data)
+        manifest.write_text(saved.replace(entry(original), entry(data)))
+        yield
+    finally:
+        chunk.write_bytes(original)
+        manifest.write_text(saved)
+
+
+def test(codec, suffix):
+    print(codec)
+    options = ["--compress", codec] if suffix else []
+    dump_dir = work / "dump"
+    chunks = [dump_dir / f"demo.{table}.{number:05}.native.sql{suffix}"
+              for table, number in [("bag", 0), ("bag", 1), ("bag", 2), ("bag", 3),
+                                    ("ids", 0), ("ids", 200000)]]
+    entries = [f"{i}\t{chunk.name}\t{n}"
+               for i, (chunk, n) in enumerate(zip(chunks, (2, 2, 2, 1, 1, 1)), 1)]
+    with server(work / "source", "+09:00") as source:
+        print(sql(source, "SELECT VERSION()"))
         sql(source, """CREATE DATABASE demo;
           CREATE TABLE demo.bag(v VARBINARY(8)) ENGINE=InnoDB;
           INSERT INTO demo.bag VALUES (0x61),(0x61),(NULL),(0x62),(0x61),(NULL),(0x62);
@@ -154,24 +199,57 @@ def test():
         expected = sql(source, BAG)
         for dump, size in [("dump", "2"), ("other", "3")]:
             sp.run(["target/debug/mydumper-rs", work / dump, "--database", "demo",
-                    "--port", str(source), "--rows-per-file", size, "--threads", "3",
+                    "--port", str(source), "--rows-per-file", size, *options, "--threads", "3",
                     "--allow-global-read-lock", "--split-primary-key"], env=ENV, check=True)
     with server(work / "partial_target") as port:
         account(port)
+        tail = chunks[-1]
+        original = tail.read_bytes()
+        tail.write_bytes(original[:-1])
+        reject(command(port, "--resumable"), "SHA-256 mismatch")
+        tail.write_bytes(original)
+        if suffix:
+            with reseal(tail, original[:-1]):
+                reject(command(port, "--resumable"), "stream failed")
+                assert not (work / "receipt").exists()
         disconnect(port, "ddl")
         reject(command(port, receipt="partial"), "database mismatch")
         reject(command(port, "--resumable"), "empty target")
-    with server(work / "target") as port:
+    with server(work / "duplicates") as port:
+        account(port)
+        with reseal(chunks[-1], chunks[-2].read_bytes()):
+            reject(command(port, "--resumable", receipt="duplicate"), "MySQL operation failed")
+            reject(command(port, receipt="duplicate"), "MySQL operation failed")
+            assert sql(port, LEDGER).splitlines() == entries[:-1]
+            assert sql(port, "SELECT id FROM demo.ids") == "1"
+    with server(work / "target", "-07:00") as port:
         account(port)
         for fault, count in [("mid", 1), ("before", 1), ("after", 2)]:
             disconnect(port, fault)
             ledger = sql(port, LEDGER)
             rows = sql(port, "SELECT COUNT(*) FROM demo.bag")
             print(fault, ledger, rows, sep="\n")
-            assert len(ledger.splitlines()) == count and int(rows) == count * 2
+            assert ledger.splitlines() == entries[:count] and int(rows) == count * 2
+        chunk = chunks[2]
+        original = chunk.read_bytes()
+        # Append an empty gzip member or skippable zstd frame. Decoded SQL
+        # stays identical, so only a digest of stored bytes detects the edit.
+        extra = {".gz": gzip.compress(b""), ".zst": bytes.fromhex("502a4d1800000000")}
+        changed = original + extra[suffix] if suffix else chunks[0].read_bytes()
+        truncation = "stream failed" if suffix else "invalid native framing"
+        for error, replacement in [("input changed", changed), (truncation, original[:-1])]:
+            assert original != replacement
+            try:
+                disconnect(port, error, lambda: chunk.write_bytes(replacement))
+            finally:
+                chunk.write_bytes(original)
+            assert sql(port, LEDGER) == ledger
+            assert sql(port, "SELECT COUNT(*) FROM demo.bag") == "4"
+        with reseal(chunk, chunks[0].read_bytes()):
+            reject(command(port), "mismatch")
         reject(command(port, "--resumable"), "empty target")
         reject(command(port, dump="other"), "mismatch")
-        chunk = next((work / "dump").glob("demo.bag.00000.*"))
+        chunk = chunks[0]
         original = chunk.read_bytes()
         chunk.write_bytes(original + b"\n")
         reject(command(port), "SHA-256 mismatch")
@@ -183,7 +261,7 @@ def test():
             assert sql(port, BAG) == expected
             assert sql(port, "SELECT id FROM demo.ids ORDER BY id") == "1\n999999"
             ledger = sql(port, LEDGER)
-            assert len(ledger.splitlines()) == 6 and "ids.200000." in ledger
+            assert ledger.splitlines() == entries
         print(ledger, expected, sep="\n")
     # Give an otherwise identical offline copy a new server UUID.
     clone = work / "clone"
@@ -191,7 +269,7 @@ def test():
     (clone / "auto.cnf").unlink()
     with server(clone) as port:
         reject(command(port), "mismatch")
-    with server(work / "target") as port:
+    with server(work / "target", "-07:00") as port:
         sql(port, "ALTER TABLE demo.bag ADD COLUMN unexpected INT")
         reject(command(port), "schema mismatch")
         sql(port, "ALTER TABLE demo.bag DROP COLUMN unexpected")
@@ -243,18 +321,33 @@ def temporal_files(port):
     return files
 
 
-def seal(files):
+def encoded(body, suffix):
+    data = (MODE + body).encode()
+    if suffix == ".gz":
+        return gzip.compress(data)
+    if suffix == ".zst":
+        # One small raw block in a single-segment zstd frame. No CLI needed
+        # to reseal deliberately malformed SQL in the private Linux image.
+        assert len(data) < 128 * 1024
+        return (bytes.fromhex("28b52ffda0") + len(data).to_bytes(4, "little")
+                + (len(data) * 8 + 1).to_bytes(3, "little") + data)
+    return data
+
+
+def seal(files, suffix):
     manifest = ["mydumper-rs v1 sha256"]
     for stem, body in files.items():
-        path = work / "dump" / (stem + ".native.sql")
-        data = (MODE + body).encode()
+        path = work / "dump" / (stem + ".native.sql" + suffix)
+        data = encoded(body, suffix)
         path.write_bytes(data)
         manifest.append(f"{hashlib.sha256(data).hexdigest()} {len(data)} {path.name}")
     manifest.append(f"complete {len(files)}")
     (work / "dump" / "mydumper-rs.manifest").write_text("\n".join(manifest) + "\n")
 
 
-def temporal_test():
+def temporal_test(codec, suffix):
+    real = os.getenv("MYDUMPER_TEST_TEMPORAL_EXPORT") == "1"
+    print("temporal", codec, "export" if real else "fixture", "+09:00 -> -07:00")
     (work / "dump").mkdir()
     with server(work / "source", "+09:00") as port:
         assert sql(port, "SELECT @@time_zone") == "+09:00"
@@ -274,6 +367,11 @@ def temporal_test():
         expected = snapshot(port)
         assert "1709218800.123456" in expected and "1700000001.000000" in expected
         files = temporal_files(port)
+        if real:
+            options = ["--compress", codec] if suffix else []
+            sp.run(["target/debug/mydumper-rs", work / "export", "--database", "demo",
+                    "--port", str(port), "--rows-per-file", "2", *options, "--threads", "3",
+                    "--allow-global-read-lock"], env=ENV, check=True)
     with server(work / "target", "-07:00") as port:
         account(port)
         assert sql(port, "SELECT @@time_zone") == "-07:00"
@@ -291,27 +389,51 @@ def temporal_test():
                 ("demo.bag.00000", "-125:", "-839:"),
                 ("demo.a.00000", "INSERT", UTC + "INSERT")]:
             assert old in files[name], (name, old)
-            seal({**files, name: files[name].replace(old, new)})
+            seal({**files, name: files[name].replace(old, new)}, suffix)
             reject(command(port, "--resumable"), "native preflight:")
             assert not (work / "receipt").exists()
             assert sql(port, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name IN ('demo','_myloader_rs_v1')") == "0"
-        seal(files)
+        if real:
+            (work / "dump").rename(work / "invalid")
+            (work / "export").rename(work / "dump")
+        else:
+            seal(files, suffix)
+        entries = [f"{i}\tdemo.{stem}.native.sql{suffix}\t{count}"
+                   for i, (stem, count) in enumerate([("a.00000", 1), ("bag.00000", 2),
+                                                       ("bag.00001", 1)], 1)]
+        chunk = work / "dump" / ("demo.bag.00000.native.sql" + suffix)
+        original = chunk.read_bytes()
+        if suffix:
+            with reseal(chunk, original[:-1]):
+                reject(command(port, "--resumable"), "stream failed")
+                assert not (work / "receipt").exists()
         for fault, n in [("mid", 0), ("before", 0), ("after", 2)]:
             disconnect(port, fault)
             assert int(sql(port, "SELECT COUNT(*) FROM demo.bag")) == n
-            assert len(sql(port, LEDGER).splitlines()) == 1 + n // 2
+            assert sql(port, LEDGER).splitlines() == entries[:1 + n // 2]
+            if fault == "mid":
+                body = files["demo.bag.00000"]
+                invalid = body.rsplit("\n", 2)[0] + "\nCOMMIT;\n"
+                for error, changed in [("invalid UTC chunk header", body.replace(UTC, "")),
+                                       ("invalid native row", invalid)]:
+                    try:
+                        disconnect(port, error, lambda: chunk.write_bytes(encoded(changed, suffix)))
+                    finally:
+                        chunk.write_bytes(original)
+                    assert sql(port, LEDGER).splitlines() == entries[:1]
+                    assert sql(port, "SELECT COUNT(*) FROM demo.bag") == "0"
             print("temporal", fault, n, sql(port, LEDGER))
         for _ in range(3):
             sp.run(command(port), env=ENV, check=True)
             assert snapshot(port) == expected
-            assert len(sql(port, LEDGER).splitlines()) == 3
+            assert sql(port, LEDGER).splitlines() == entries
         print(expected)
 
 
-with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
-    work = Path(directory)
-    test()
-
-with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
-    work = Path(directory)
-    temporal_test()
+for mode, extension in [("plain", ""), ("gzip", ".gz"), ("zstd", ".zst")]:
+    with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
+        work = Path(directory)
+        test(mode, extension)
+    with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
+        work = Path(directory)
+        temporal_test(mode, extension)
