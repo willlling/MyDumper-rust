@@ -14,10 +14,8 @@ use std::{
 
 const HELP: &str =
     "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
-       myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT
-Native resume uses MYLOADER_USER and MYLOADER_PASSWORD on an exclusive target.
 Default: validate filenames and print the plan offline.
-Start only on an empty, disposable MySQL 8 instance at 127.0.0.1. Trusted SQL only.";
+Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
 
 struct Target<'a> {
     port: u16,
@@ -147,16 +145,21 @@ fn load_tables(
     failure.into_inner().map_or(Ok(()), Err)
 }
 
+fn help() -> String {
+    format!("{HELP}\n\nNative InnoDB restore on an exclusive target with MYLOADER_USER and MYLOADER_PASSWORD:\n\
+    myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT")
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     if matches!(args,[s] if s=="--help" || s=="-h") {
-        println!("{HELP}");
+        println!("{}", help());
         return Ok(());
     }
     let Some((dir, opts)) = args.split_first() else {
-        return Err(HELP.into());
+        return Err(help());
     };
     if dir.starts_with('-') {
-        return Err(HELP.into());
+        return Err(help());
     }
     if let [execute, p, port, mode, receipt] = opts {
         if execute == "--execute"
@@ -199,7 +202,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 login,
             })
         }
-        _ => return Err(HELP.into()),
+        _ => return Err(help()),
     };
     let dir = Path::new(dir);
     let plan = Plan::scan(dir)?;

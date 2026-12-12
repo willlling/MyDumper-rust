@@ -93,10 +93,6 @@ impl Plan {
         Ok(plan)
     }
 
-    pub fn verified_manifest(&self) -> Option<&[u8]> {
-        self.verified.as_deref()
-    }
-
     // Reconstruct the canonical inventory from validated filenames only.
     // No path from an untrusted manifest is ever opened.
     fn manifest(&self, dir: &Path) -> io::Result<Vec<u8>> {
@@ -185,6 +181,10 @@ impl Plan {
             native,
             verified: None,
         })
+    }
+
+    pub fn verified_manifest(&self) -> Option<&[u8]> {
+        self.verified.as_deref()
     }
 
     pub fn schemas(&self) -> impl Iterator<Item = (&str, Option<&str>)> {

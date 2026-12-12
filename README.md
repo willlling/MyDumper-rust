@@ -295,7 +295,11 @@ unset MYLOADER_USER MYLOADER_PASSWORD
 
 Run `cargo build --locked` then `python3 tests/resume.py` as a non-root
 user with MySQL 8 `mysqld` and `mysql` on PATH. The test creates temporary
-servers under target and relays MySQL packets to interrupt DDL, a second
+servers under target. On Linux with restricted host MySQL datadirs, use
+the Docker commands in `.github/workflows/resume.yml`. CI runs the server,
+relay and clients together as an unprivileged user with loopback only.
+Only the two binaries and test script are mounted, all read-only.
+The relay intercepts MySQL packets to interrupt DDL, a second
 chunk, COMMIT before delivery and the server's OK before client receipt.
 For the seven-row bag the expected committed chunks/rows are 1/2, 1/2
 and 2/4 after the three data failures. Repeated resume yields six ledger

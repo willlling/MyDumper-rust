@@ -34,7 +34,7 @@ impl<'a> Backup<'a> {
             .verified_manifest()
             .ok_or("resume requires a native dump")?;
         // Only the canonical bytes rebuilt by Plan::scan, never external paths.
-        let files = std::str::from_utf8(manifest)
+        let files: BTreeMap<_, _> = std::str::from_utf8(manifest)
             .unwrap()
             .lines()
             .skip(1)
@@ -44,6 +44,9 @@ impl<'a> Backup<'a> {
                 Some((parts.nth(1)?, digest))
             })
             .collect();
+        if files.keys().any(|name| !name.ends_with(".native.sql")) {
+            return Err("resume requires uncompressed native files".into());
+        }
         let mut databases = plan.schemas().filter(|(_, db)| db.is_none());
         let db = databases.next().unwrap().0.split('-').next().unwrap();
         if databases.next().is_some() || db.eq_ignore_ascii_case(STATE) {
