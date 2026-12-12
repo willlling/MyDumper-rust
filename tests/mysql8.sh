@@ -21,7 +21,7 @@ loader=target/debug/myloader-rs
 start_server() {
     stop_server
     server=$(docker run -d --rm -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_ROOT_HOST=% \
-        -p 127.0.0.1::3306 mysql:8.0)
+        -p 127.0.0.1::3306 mysql:8.0 "$@")
     port=$(docker port "$server" 3306/tcp | sed -n 's/^127\.0\.0\.1://p')
     [[ "$port" =~ ^[0-9]+$ ]]
     client=(mysql --no-defaults --login-path=ci --protocol=TCP -h127.0.0.1 -P"$port" --default-character-set=utf8mb4 -BN)
@@ -399,3 +399,13 @@ expect_failure "$loader" "$dump" "${execute[@]}" --batch-native
 batch_snapshot > "$work/after-batch"
 diff -u "$work/before-batch" "$work/after-batch"
 echo "Batched native DDL, duplicate rows, large row and special values verified"
+
+# Reuse the two-container cleanup trap for a fresh pair with opposite offsets.
+docker rm -f "$source_server" >/dev/null
+source_server=
+start_server --default-time-zone=+09:00
+source_server=$server
+batch_port=$port
+server=
+start_server --default-time-zone=-07:00
+python3 tests/batch_time.py "$batch_port" "$port" "$work/batch-time"

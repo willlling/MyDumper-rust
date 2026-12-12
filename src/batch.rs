@@ -1,26 +1,100 @@
 //! Only the canonical data grammar emitted by mydumper-rs. No general SQL parsing.
-use super::Target;
+mod temporal;
+use super::{input, Plan, Target};
 use myloader_rs::identifier;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::{collections::BTreeMap, path::Path};
+use temporal::Columns;
 
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';\n";
 const MAX_ROWS: usize = 512;
 const MAX_BATCH: usize = 512 * 1024;
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 
+const UTC: &str = "SET SESSION time_zone='+00:00';\n";
+type Schemas<'a> = BTreeMap<(&'a str, &'a str), &'a str>;
+
+// Retain only paths. Even with many wide tables, column metadata lives
+// for one table at a time during validation and one per active worker.
+pub fn preflight<'a>(dir: &Path, plan: &'a Plan) -> Result<Schemas<'a>, String> {
+    let mut schemas = Schemas::new();
+    let mut groups = BTreeMap::new();
+    for (db, files) in plan.tables() {
+        groups.insert((db, table_name(files[0])?), files);
+    }
+    for (name, db) in plan.schemas() {
+        let Some(db) = db else {
+            // Database files never have temporal session directives.
+            let prefix = format!("{MODE}CREATE DATABASE `");
+            let mut buf = vec![0; prefix.len()];
+            input(&dir.join(name))
+                .and_then(|mut r| r.read_exact(&mut buf))
+                .map_err(|e| format!("{name}: {e}"))?;
+            if buf != prefix.as_bytes() {
+                return Err(format!("{name}: invalid native database header"));
+            }
+            continue;
+        };
+        let table = name
+            .split_once('.')
+            .and_then(|(_, tail)| tail.split_once("-schema"))
+            .map(|(t, _)| t)
+            .ok_or("invalid table schema")?;
+        let columns = read_schema(dir, name, table)?;
+        if !columns.is_empty() {
+            schemas.insert((db, table), name);
+        }
+        let batch = Batch {
+            table,
+            limit: MAX_LINE - 256,
+            columns,
+        };
+        if let Some(files) = groups.remove(&(db, table)) {
+            for file in files {
+                input(&dir.join(file))
+                    .and_then(|r| batch.copy(r, io::sink()))
+                    .map_err(|e| format!("{file}: batch preflight: {e}"))?;
+            }
+        }
+    }
+    if !groups.is_empty() {
+        return Err("missing native table schema".into());
+    }
+    Ok(schemas)
+}
+
+fn read_schema(dir: &Path, name: &str, table: &str) -> Result<Columns, String> {
+    input(&dir.join(name))
+        .and_then(|r| temporal::schema(r, table))
+        .map_err(|_| format!("{name}: invalid native schema or temporal header"))
+}
+
+fn table_name(name: &str) -> Result<&str, String> {
+    name.split('.')
+        .nth(1)
+        .filter(|t| identifier(t))
+        .ok_or_else(|| "invalid table".into())
+}
+
 pub struct Batch<'a> {
     table: &'a str,
     limit: usize,
+    columns: Columns,
 }
 
 impl<'a> Batch<'a> {
-    pub fn check(target: &Target, db: &str, name: &'a str) -> Result<Self, String> {
-        // Plan has validated db.table.chunk and restricted identifiers to ASCII.
-        let table = name
-            .split('.')
-            .nth(1)
-            .filter(|t| identifier(t))
-            .ok_or("invalid table")?;
+    pub fn check(
+        target: &Target,
+        db: &str,
+        name: &'a str,
+        dir: &Path,
+        schemas: &Schemas,
+    ) -> Result<Self, String> {
+        let table = table_name(name)?;
+        let columns = match schemas.get(&(db, table)) {
+            Some(schema) => read_schema(dir, schema, table)?,
+            None => Columns::new(),
+        };
         let result = target
             .client()
             .arg(format!("--database={db}"))
@@ -40,6 +114,7 @@ impl<'a> Batch<'a> {
         // Leave room for COM_QUERY framing and attributes.
         Ok(Self {
             table,
+            columns,
             limit: packet.min(MAX_LINE) - 256,
         })
     }
@@ -66,13 +141,20 @@ impl<'a> Batch<'a> {
                     "native row exceeds packet or line limit",
                 ));
             }
-            if bytes == 0 {
-                if line != MODE {
+            let header = if bytes == 0 {
+                Some(MODE)
+            } else if bytes == MODE.len() as u64 && !self.columns.is_empty() {
+                Some(UTC)
+            } else {
+                None
+            };
+            if let Some(expected) = header {
+                if line != expected {
                     return Err(invalid());
                 }
-                out.write_all(MODE.as_bytes())?;
+                out.write_all(expected.as_bytes())?;
             } else {
-                let (prefix, tuple) = parse(&line, &start).ok_or_else(invalid)?;
+                let (prefix, tuple) = parse(&line, &start, &self.columns).ok_or_else(invalid)?;
                 if rows > 0
                     && (rows == MAX_ROWS
                         || !statement.starts_with(prefix)
@@ -107,25 +189,41 @@ fn invalid() -> io::Error {
     )
 }
 
-fn parse<'a>(line: &'a str, start: &str) -> Option<(&'a str, &'a str)> {
+fn parse<'a>(line: &'a str, start: &str, temporal: &Columns) -> Option<(&'a str, &'a str)> {
     let sql = line.strip_suffix(";\n")?;
     let (columns, tuple) = sql.strip_prefix(start)?.split_once(") VALUES ")?;
     let mut values = tuple.strip_prefix('(')?.strip_suffix(')')?;
+    let mut seen = std::collections::BTreeSet::new();
     for (i, column) in columns.split(',').enumerate() {
-        if !identifier(column.strip_prefix('`')?.strip_suffix('`')?) {
+        let name = column.strip_prefix('`')?.strip_suffix('`')?;
+        if !identifier(name) {
             return None;
         }
         if i > 0 {
             values = values.strip_prefix(',')?;
         }
-        values = literal(values)?;
+        values = if let Some(field) = temporal.get(name) {
+            if !seen.insert(name) {
+                return None;
+            }
+            if let Some(rest) = values.strip_prefix("NULL") {
+                rest
+            } else {
+                let (value, rest) = values.strip_prefix('\'')?.split_once('\'')?;
+                if !field.valid(value) {
+                    return None;
+                }
+                rest
+            }
+        } else {
+            literal(values)?
+        };
     }
-    values
-        .is_empty()
+    (values.is_empty() && seen.len() == temporal.len())
         .then(|| (&sql[..sql.len() - tuple.len()], tuple))
 }
 
-// Consume one whole token before accepting a separator. Strings are always hex.
+// Consume one whole token before accepting a separator. Non-temporal strings are always hex.
 fn literal(s: &str) -> Option<&str> {
     if let Some(rest) = s.strip_prefix("NULL") {
         return Some(rest);
@@ -154,7 +252,12 @@ mod tests {
 
     fn run(sql: &str, limit: usize) -> io::Result<String> {
         let mut out = Vec::new();
-        let bytes = Batch { table: "t", limit }.copy(sql.as_bytes(), &mut out)?;
+        let bytes = Batch {
+            table: "t",
+            limit,
+            columns: Columns::new(),
+        }
+        .copy(sql.as_bytes(), &mut out)?;
         assert_eq!(bytes as usize, sql.len());
         Ok(String::from_utf8(out).unwrap())
     }

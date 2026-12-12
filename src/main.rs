@@ -78,6 +78,11 @@ impl Target<'_> {
         if self.batch && !plan.is_native() {
             return Err("--batch-native requires a native dump".into());
         }
+        let schemas = if self.batch {
+            batch::preflight(dir, plan)?
+        } else {
+            Default::default()
+        };
         self.check_empty()?;
         for (name, db) in plan.schemas() {
             self.send(dir, name, db, None)?;
@@ -85,7 +90,7 @@ impl Target<'_> {
         load_tables(plan.tables(), threads, |db, name| {
             let batch = self
                 .batch
-                .then(|| batch::Batch::check(self, db, name))
+                .then(|| batch::Batch::check(self, db, name, dir, &schemas))
                 .transpose()?;
             self.send(dir, name, Some(db), batch)
         })
