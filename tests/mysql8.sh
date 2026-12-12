@@ -39,6 +39,17 @@ expect_failure() {
     grep -F "$expected_error" "$work/error"
 }
 
+source tests/temporal.sh
+start_server --default-time-zone=+09:00
+source_server=$server
+temporal_port=$port
+server=
+start_server --default-time-zone=-07:00
+temporal_test "$temporal_port" "$port"
+stop_server
+docker rm -f "$source_server" >/dev/null
+source_server=
+
 dump=$work/plain
 cp -R fixtures/shop "$dump"
 rm "$dump/metadata"
