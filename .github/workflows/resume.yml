@@ -11,7 +11,7 @@ jobs:
       - run: cargo build --locked
       - name: Build disposable MySQL 8 environment
         run: docker build -t restore-faults - < tests/resume.Dockerfile
-      - name: Test plain, gzip and zstd transactions and stream failures
+      - name: Test transaction faults, stream failures and committed rows across all codecs
         run: |
           docker run --rm --network none -e MYDUMPER_TEST_TEMPORAL_EXPORT=1 \
             -v "$PWD/tests/resume.py:/tmp/restore/resume.py:ro" \

@@ -319,8 +319,8 @@ INSERT on the dump database and `_myloader_rs_v1`. Escape underscores
 in database grant patterns. Avoid partial revokes, filtered metadata,
 replication and any other clients that can modify data, grants or DDL.
 The advisory lock only coordinates these resumable sessions. Keep the
-target isolated even between attempts. Hidden triggers, deliberate state
-forgery and same-count row changes are outside the checks.
+target isolated even between attempts. Hidden triggers, concurrent changes
+and deliberate state forgery are outside the checks.
 
 ```bash
 set +x
@@ -344,8 +344,29 @@ unset MYLOADER_USER MYLOADER_PASSWORD
 * Resume verifies the receipt, server UUID, exact manifest, database and
   InnoDB table inventory, SHOW CREATE definitions (except the moving
   AUTO_INCREMENT counter), visible triggers, ordered ledger prefix and
-  full row counts. It can take time to count large tables. A completed
-  run accepts another matching resume and skips every committed chunk.
+  all committed rows. Before appending data or reporting completion, it
+  rereads the trusted chunks named by the v1 ledger, checks each chunk's
+  row count and scans each target table once. Tables without committed
+  chunks must be empty. A mismatch stops the run without changing progress.
+  Existing v1 receipts work with their matching v1 ledgers and original
+  dumps. Verification recomputes contents from those files on each retry.
+  Missing or incompatible state is rejected. There is no migration or
+  fallback to trusting a count.
+* Each row uses the exporter's column order and text protocol bytes. NULL
+  has its own marker. Non-NULL fields carry lengths and exact bytes after
+  hex decoding or removal of temporal quotes. UTC keeps TIMESTAMP instants
+  comparable across server zones. DATE, DATETIME and signed TIME retain
+  their original calendar or duration values and fractional precision.
+* For each table the loader draws a fresh 32-byte salt and compares counts
+  and sums of salted SHA-256 row hashes modulo 2^256. Order is irrelevant
+  and duplicates contribute repeatedly. This probabilistic check assumes
+  fixed inputs and a trusted server. It runs under the session lock before
+  the next transaction and adds a linear pass over committed input and
+  target rows, including on completed retries. Allow memory for the largest
+  target row. This check covers previously committed rows at startup. It
+  does not rescan new writes at the end of the same invocation. To verify
+  a finished restore, run the same `--resume` command again with the target
+  still isolated.
 * One transaction contains a chunk's single-row native INSERTs and its
   `_myloader_rs_v1.chunks` entry. The ledger stores sequence, filename,
   SHA-256 and row count. Sequence follows actual plan order, including
@@ -410,8 +431,15 @@ The relay intercepts MySQL packets to interrupt DDL, a second
 chunk, COMMIT before delivery and the server's OK before client receipt.
 For the seven-row bag the expected committed chunks/rows are 1/2, 1/2
 and 2/4 after the three data failures. Repeated resume yields six ledger
-entries across two tables, with two NULLs, three hex 61 and two hex 62
-in the bag and primary keys 1 and 999999 in the other table.
+entries across two populated tables, with two NULLs, three hex 61 and two hex 62
+in the bag and primary keys 1 and 999999 in the other populated table.
+Tests cover duplicate counts, reordering, unrecorded rows, a 1 MiB BLOB,
+temporal precisions 0 through 6, a change of server time zone and one
+microsecond edits before and after completion. Look for `no writes` lines
+for changed values, duplicate counts and the same primary key with a changed
+payload. These assertions compare actual rows, progress and Performance
+Schema write counters on the disposable instance. The restore account
+needs no extra monitoring privileges.
 
 ## Check locally
 

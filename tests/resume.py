@@ -37,6 +37,7 @@ def server(data, zone="+00:00"):
     with listener() as sock:
         port = sock.getsockname()[1]
     args = ["mysqld", "--no-defaults", f"--datadir={data}", f"--default-time-zone={zone}", "--mysqlx=OFF",
+            "--performance-schema=ON",
             f"--port={port}", "--bind-address=127.0.0.1", "--socket=local.sock",
             "--secure-file-priv=NULL", "--log-error=server.log"]
     init = data.parent / "init.sql"
@@ -180,6 +181,93 @@ def reseal(chunk, data):
         manifest.write_text(saved)
 
 
+BAG_STATE = BAG + "; SELECT id FROM demo.ids ORDER BY id; SELECT v FROM demo.empty_table ORDER BY v"
+TIME_STATE = "SELECT * FROM demo.a; SELECT * FROM demo.bag ORDER BY d; SELECT * FROM demo.z"
+
+
+def unchanged_on_rejection(port, case, message, tables=BAG_STATE):
+    def state():
+        writes = sql(port, """SELECT OBJECT_SCHEMA,OBJECT_NAME,COUNT_WRITE
+            FROM performance_schema.table_io_waits_summary_by_table
+            WHERE OBJECT_SCHEMA IN ('demo','_myloader_rs_v1') AND COUNT_WRITE > 0
+            ORDER BY OBJECT_SCHEMA,OBJECT_NAME""")
+        assert "_myloader_rs_v1" in writes and "demo" in writes
+        return sql(port, LEDGER), sql(port, UTC + tables), writes
+
+    before = state()
+    result = sp.run(command(port), env=ENV, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr == f"error: {message}\n", result.stderr
+    assert state() == before
+    print(f"rejected {case}: {len(before[0].splitlines())} committed chunks, no writes")
+
+
+def partial_changes(port):
+    # First explicit resume. The second bag chunk must not be appended even
+    # when an unexpected row is in a table later in the plan.
+    sql(port, "UPDATE demo.bag SET v='changed' WHERE v='a' LIMIT 1")
+    unchanged_on_rejection(port, "changed value", "target row content mismatch: bag")
+    sql(port, "UPDATE demo.bag SET v='a' WHERE v='changed'")
+    sql(port, "INSERT INTO demo.ids VALUES (42)")
+    unchanged_on_rejection(port, "unrecorded row", "target row count mismatch: ids")
+    sql(port, "DELETE FROM demo.ids; INSERT INTO demo.empty_table VALUES (1)")
+    unchanged_on_rejection(port, "empty table insert", "target row count mismatch: empty_table")
+    sql(port, "DELETE FROM demo.empty_table")
+
+
+def completed_changes(port):
+    sql(port, "DELETE FROM demo.ids WHERE id=1; INSERT INTO demo.ids VALUES (2)")
+    unchanged_on_rejection(port, "replaced key", "target row content mismatch: ids")
+    sql(port, "UPDATE demo.ids SET id=1 WHERE id=2")
+    sql(port, "UPDATE demo.bag SET v=X'' WHERE v IS NULL")
+    unchanged_on_rejection(port, "NULL to empty", "target row content mismatch: bag")
+    sql(port, "UPDATE demo.bag SET v=NULL WHERE v=X''")
+    # Same distinct values and parity, different multiplicities.
+    sql(port, "UPDATE demo.bag SET v='b' WHERE v='a' LIMIT 2")
+    unchanged_on_rejection(port, "duplicate counts", "target row content mismatch: bag")
+    sql(port, """DELETE FROM demo.bag;
+        INSERT INTO demo.bag VALUES ('b'),('b'),(NULL),(NULL),('a'),('a'),('a')""")
+    sp.run(command(port), env=ENV, check=True)
+
+
+def boundary_sample(options):
+    with server(work / "wide_source") as source:
+        sql(source, """CREATE DATABASE demo;
+            CREATE TABLE demo.wide(i BIGINT, u BIGINT UNSIGNED, d DECIMAL(40,12),
+              c CHAR(8), t TEXT, v VARCHAR(20), b BINARY(5), payload LONGBLOB)
+              ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            INSERT INTO demo.wide VALUES
+              (-9223372036854775808,18446744073709551615,-123456789012345678901.010000000001,
+               'hi ',X'f09f9880000d0a275c2c',X'',X'ff00',REPEAT(X'00ff',524288));
+            SET SESSION cte_max_recursion_depth=4096;
+            INSERT INTO demo.wide WITH RECURSIVE r(i) AS
+              (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<4096)
+              SELECT i,i,i/10,NULL,'text','a ',NULL,X'' FROM r""")
+        sp.run(["target/debug/mydumper-rs", work / "wide", "--database", "demo",
+                "--port", str(source), "--rows-per-file", "128", *options], env=ENV, check=True)
+    with server(work / "wide_target") as port:
+        account(port)
+
+        def run(mode):
+            return sp.run(command(port, mode, "wide", "wide_receipt"), env=ENV,
+                          text=True, capture_output=True, timeout=60)
+
+        run("--resumable").check_returncode()
+        start = time.monotonic()
+        result = run("--resume")
+        result.check_returncode()
+        assert "33 already committed" in result.stdout
+        print(f"4097 rows, 33 chunks, 1 MiB blob, retry {time.monotonic()-start:.3f}s")
+        for change in ["d=d+0.000000000001", "payload=CONCAT(X'01',SUBSTR(payload,2))",
+                       "t=LOWER('TEXT')"]:
+            sql(port, f"UPDATE demo.wide SET {change} WHERE i<0")
+            result = run("--resume")
+            assert result.returncode == 1 and result.stderr == "error: target row content mismatch: wide\n"
+            sql(port, """UPDATE demo.wide SET d=-123456789012345678901.010000000001,
+                payload=REPEAT(X'00ff',524288),t=X'f09f9880000d0a275c2c' WHERE i<0""")
+        run("--resume").check_returncode()
+
+
 def test(codec, suffix):
     print(codec)
     options = ["--compress", codec] if suffix else []
@@ -192,6 +280,7 @@ def test(codec, suffix):
     with server(work / "source", "+09:00") as source:
         print(sql(source, "SELECT VERSION()"))
         sql(source, """CREATE DATABASE demo;
+          CREATE TABLE demo.empty_table(v INT) ENGINE=InnoDB;
           CREATE TABLE demo.bag(v VARBINARY(8)) ENGINE=InnoDB;
           INSERT INTO demo.bag VALUES (0x61),(0x61),(NULL),(0x62),(0x61),(NULL),(0x62);
           CREATE TABLE demo.ids(id INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;
@@ -226,6 +315,8 @@ def test(codec, suffix):
         account(port)
         for fault, count in [("mid", 1), ("before", 1), ("after", 2)]:
             disconnect(port, fault)
+            if fault == "mid":
+                partial_changes(port)
             ledger = sql(port, LEDGER)
             rows = sql(port, "SELECT COUNT(*) FROM demo.bag")
             print(fault, ledger, rows, sep="\n")
@@ -262,7 +353,17 @@ def test(codec, suffix):
             assert sql(port, "SELECT id FROM demo.ids ORDER BY id") == "1\n999999"
             ledger = sql(port, LEDGER)
             assert ledger.splitlines() == entries
+        swap = "UPDATE _myloader_rs_v1.chunks SET n=3-n WHERE seq IN (1,4)"
+        sql(port, swap)
+        unchanged_on_rejection(port, "swapped chunk counts", f"ledger row count mismatch: {chunks[0].name}")
+        sql(port, swap)
+        sql(port, "UPDATE _myloader_rs_v1.chunks SET digest=REPEAT(X'ff',64) WHERE seq=1")
+        unchanged_on_rejection(port, "invalid ledger bytes", "invalid ledger row")
+        digest = hashlib.sha256(chunks[0].read_bytes()).hexdigest()
+        sql(port, f"UPDATE _myloader_rs_v1.chunks SET digest='{digest}' WHERE seq=1")
+        completed_changes(port)
         print(ledger, expected, sep="\n")
+    boundary_sample(options)
     # Give an otherwise identical offline copy a new server UUID.
     clone = work / "clone"
     shutil.copytree(work / "target", clone)
@@ -302,6 +403,56 @@ def snapshot(port):
         ROLLBACK""")
 
 
+def precision_table(port):
+    columns, values = [], []
+    for p in range(7):
+        fraction = "." + "123456"[:p] if p else ""
+        for kind, base in [("TIME", "-123:45:01"), ("DATETIME", "1968-02-29 12:00:01"),
+                           ("TIMESTAMP", "2020-01-01 01:02:03")]:
+            columns.append(f"{kind}{p} {kind}({p}) NULL")
+            values.append(f"'{base}{fraction}'")
+    sql(port, "CREATE TABLE demo.z(" + ",".join(columns) + ") ENGINE=InnoDB;"
+              "INSERT INTO demo.z VALUES (" + ",".join(values) + ")")
+
+
+def temporal_changes(port):
+    def mismatch(table, case):
+        unchanged_on_rejection(port, case, f"target row content mismatch: {table}", TIME_STATE)
+
+    sql(port, "UPDATE demo.a SET payload=2 WHERE n=1")
+    mismatch("a", "same primary key with changed payload")
+    sql(port, "UPDATE demo.a SET payload=1 WHERE n=1")
+
+    # First two bag rows survived a lost COMMIT response. A new connection
+    # sees different wall times for the same instant.
+    views = sql(port, """SET time_zone='+09:00';
+        SELECT ts, UNIX_TIMESTAMP(ts) FROM demo.bag WHERE ts IS NOT NULL;
+        SET time_zone='-07:00';
+        SELECT ts, UNIX_TIMESTAMP(ts) FROM demo.bag WHERE ts IS NOT NULL""").splitlines()
+    assert views == ["2024-03-01 00:00:00.123456\t1709218800.123456",
+                     "2024-02-29 08:00:00.123456\t1709218800.123456"], views
+    print("same instant", views)
+    for col in ["ts", "dt", "span", "u"]:
+        keep = ",u=u" if col != "u" else ""
+        for op in ["+", "-"]:
+            sql(port, UTC + f"UPDATE demo.bag SET {col}={col}{op}INTERVAL 1 MICROSECOND"
+                      f"{keep} WHERE d='2024-02-29'")
+            if op == "+":
+                mismatch("bag", f"{col} +1 microsecond")
+    # Restore the date but leave the automatically updated timestamp changed.
+    sql(port, UTC + """SET timestamp=1700000000;
+        UPDATE demo.bag SET d='2024-02-28' WHERE d='2024-02-29';
+        UPDATE demo.bag SET d='2024-02-29' WHERE d='2024-02-28'""")
+    mismatch("bag", "automatic update")
+    sql(port, "SET time_zone='+09:00'; UPDATE demo.bag SET u='2023-04-01 00:00:00.000001'"
+              " WHERE d='2024-02-29'; SET GLOBAL time_zone='+05:30'")
+    sp.run(command(port), env=ENV, check=True)
+    sql(port, "UPDATE demo.z SET timestamp6=timestamp6+INTERVAL 1 MICROSECOND")
+    mismatch("z", "completed timestamp +1 microsecond")
+    sql(port, "UPDATE demo.z SET timestamp6=timestamp6-INTERVAL 1 MICROSECOND")
+    print("temporal changes rejected before and after completion")
+
+
 def temporal_files(port):
     # Build the native format independently of the exporter on this branch.
     def ddl(obj):
@@ -311,13 +462,18 @@ def temporal_files(port):
         "demo-schema-create": ddl("DATABASE demo"),
         "demo.a-schema": ddl("TABLE demo.a"),
         "demo.bag-schema": UTC + EXPLICIT + ddl("TABLE demo.bag"),
-        "demo.a.00000": "INSERT INTO `a` (`n`) VALUES (1);\n",
+        "demo.z-schema": UTC + EXPLICIT + ddl("TABLE demo.z"),
+        "demo.a.00000": "INSERT INTO `a` (`n`,`payload`) VALUES (1,1);\n",
     }
     rows = sql(port, UTC + "SELECT QUOTE(d),QUOTE(dt),QUOTE(span),QUOTE(ts),QUOTE(u) FROM demo.bag")
     for idx, row in enumerate(rows.splitlines()):
         name = f"demo.bag.{idx // 2:05d}"
         files.setdefault(name, UTC)
         files[name] += "INSERT INTO `bag` (`d`,`dt`,`span`,`ts`,`u`) VALUES (" + row.replace("\t", ",") + ");\n"
+    names = [f"{kind}{p}" for p in range(7) for kind in ("TIME", "DATETIME", "TIMESTAMP")]
+    values = sql(port, UTC + "SELECT " + ",".join(f"QUOTE({n})" for n in names) + " FROM demo.z")
+    files["demo.z.00000"] = (UTC + "INSERT INTO `z` (`" + "`,`".join(names)
+                             + "`) VALUES (" + values.replace("\t", ",") + ");\n")
     return files
 
 
@@ -352,8 +508,8 @@ def temporal_test(codec, suffix):
     with server(work / "source", "+09:00") as port:
         assert sql(port, "SELECT @@time_zone") == "+09:00"
         sql(port, """CREATE DATABASE demo;
-            CREATE TABLE demo.a(n INT) ENGINE=InnoDB;
-            INSERT INTO demo.a VALUES (1);
+            CREATE TABLE demo.a(n INT PRIMARY KEY, payload INT) ENGINE=InnoDB;
+            INSERT INTO demo.a VALUES (1,1);
             CREATE TABLE demo.bag(d DATE,dt DATETIME(6),span TIME(6),
               ts TIMESTAMP(6) NULL DEFAULT '2019-05-06 08:00:00.000001',
               u TIMESTAMP(6) NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
@@ -364,6 +520,7 @@ def temporal_test(codec, suffix):
               (NULL,NULL,NULL,NULL,NULL),
               ('2023-01-01','1990-02-28 23:59:59.123456','36:00:00.000001',
                '2000-01-01 00:00:00.000009',NULL)""")
+        precision_table(port)
         expected = snapshot(port)
         assert "1709218800.123456" in expected and "1700000001.000000" in expected
         files = temporal_files(port)
@@ -400,7 +557,7 @@ def temporal_test(codec, suffix):
             seal(files, suffix)
         entries = [f"{i}\tdemo.{stem}.native.sql{suffix}\t{count}"
                    for i, (stem, count) in enumerate([("a.00000", 1), ("bag.00000", 2),
-                                                       ("bag.00001", 1)], 1)]
+                                                       ("bag.00001", 1), ("z.00000", 1)], 1)]
         chunk = work / "dump" / ("demo.bag.00000.native.sql" + suffix)
         original = chunk.read_bytes()
         if suffix:
@@ -423,6 +580,7 @@ def temporal_test(codec, suffix):
                     assert sql(port, LEDGER).splitlines() == entries[:1]
                     assert sql(port, "SELECT COUNT(*) FROM demo.bag") == "0"
             print("temporal", fault, n, sql(port, LEDGER))
+        temporal_changes(port)
         for _ in range(3):
             sp.run(command(port), env=ENV, check=True)
             assert snapshot(port) == expected

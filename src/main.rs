@@ -166,7 +166,9 @@ fn load_tables(
 
 fn help() -> String {
     format!("{HELP}\n\nNative InnoDB restore on an exclusive target with MYLOADER_USER and MYLOADER_PASSWORD:\n\
-    myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT")
+    myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT\n\
+    Start on an empty instance with --resumable. Keep the receipt outside the dump.\n\
+    --resume verifies committed rows before appending or reporting completion.")
 }
 
 fn run(args: &[String]) -> Result<(), String> {
