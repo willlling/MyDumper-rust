@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB --port PORT --rows-per-file N [--compress gzip|zstd] [--foreign-keys] [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
+const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB --port PORT --rows-per-file N [--compress gzip|zstd] [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
 Reads MYDUMPER_USER and MYDUMPER_PASSWORD from the environment. Trusted loopback MySQL 8 only.";
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -354,24 +354,20 @@ impl Dump<'_> {
                 self.table(reader, &tables[i])
             })?
         };
+        // Compare inside the source snapshot, before committing or publishing.
+        if self.foreign {
+            let keys = Plan::pending_foreign(self.dir)?;
+            let rows: Vec<Option<String>> = source(readers[0].query(keys.query()))?;
+            keys.verify(rows.iter().map(|row| row.as_deref().unwrap_or_default()))?;
+        }
         for reader in &mut readers {
             source(reader.query_drop("COMMIT"))?;
-        }
-        let written = self.written.load(Ordering::Relaxed);
-        if self.foreign {
-            Plan::seal_foreign(self.dir, written, |keys| {
-                let rows: Vec<Option<String>> = source(readers[0].query(keys.query()))?;
-                keys.verify(rows.iter().map(|row| row.as_deref().unwrap_or_default()))?;
-                Ok(())
-            })?;
-        } else {
-            Plan::seal(self.dir, written)?;
         }
         drop(readers);
         for (name, count) in tables.iter().zip(counts) {
             println!("{name}: {count} rows");
         }
-
+        Plan::seal(self.dir, self.written.load(Ordering::Relaxed))?;
         Ok(())
     }
 }
@@ -382,6 +378,7 @@ const LOCK_BUDGET: Duration = Duration::from_secs(5);
 fn parallelism(extra: &[String]) -> Result<(usize, bool)> {
     match extra {
         [] => Ok((1, false)),
+        [flag] if flag == "--foreign-keys" => Ok((1, false)),
         [flag, n, consent, rest @ ..]
             if flag == "--threads"
                 && consent == "--allow-global-read-lock"
@@ -392,6 +389,9 @@ fn parallelism(extra: &[String]) -> Result<(usize, bool)> {
                 .filter(|n| (2..=16).contains(n))
                 .map(|n| (n, !rest.is_empty()))
                 .ok_or(HELP.into())
+        }
+        _ if extra.iter().any(|arg| arg == "--foreign-keys") => {
+            Err("--foreign-keys requires serial export and follows optional compression".into())
         }
         _ => Err(HELP.into()),
     }
@@ -557,14 +557,7 @@ fn run(args: &[String]) -> Result<()> {
         }
         _ => (Compression::Plain, extra),
     };
-    let (foreign, extra) = match extra {
-        [flag, rest @ ..] if flag == "--foreign-keys" => (true, rest),
-        _ => (false, extra),
-    };
     let (threads, split) = parallelism(extra)?;
-    if foreign && threads != 1 {
-        return Err("foreign keys require serial export".into());
-    }
     let dir = Path::new(dir);
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -591,7 +584,7 @@ fn run(args: &[String]) -> Result<()> {
         db,
         rows,
         compression,
-        foreign,
+        foreign: extra == ["--foreign-keys"],
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
     }

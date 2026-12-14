@@ -378,6 +378,71 @@ fn native_inventory_checked_before_client_start() {
 }
 
 #[test]
+fn foreign_key_mode_is_explicit_and_exclusive() {
+    use myloader_rs::Plan;
+
+    let s = Sandbox::new();
+    let dir = s.0.join("dump");
+    s.add(&["dump.partial", "a-schema-create.fk.native.sql"]);
+    fs::write(dir.join("a.t-schema.fk.native.sql"),
+        "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';\nCREATE TABLE `t` (\n  `id` int,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `rel` FOREIGN KEY (`id`) REFERENCES `t` (`id`)\n) ENGINE=InnoDB;\n").unwrap();
+    assert_eq!(Plan::pending_foreign(&dir).unwrap().alters().count(), 1);
+    Plan::seal(&dir, 2).unwrap();
+    assert!(!s.dry().status.success());
+    let run = |args: &str| {
+        s.cli()
+            .arg(&dir)
+            .args(args.split_whitespace())
+            .output()
+            .unwrap()
+    };
+    assert!(run("--dry-run --foreign-keys --threads 4").status.success());
+    for args in [
+        "--foreign-keys --foreign-keys",
+        "--execute --port 3307 --login-path demo --batch-native --foreign-keys",
+        "--execute --port 3307 --login-path demo --foreign-keys --batch-native",
+        "--execute --port 3307 --resume receipt --foreign-keys",
+        "--execute --port 3307 --resumable --foreign-keys",
+        "--execute --port 3307 --login-path demo --threads 4 --foreign-keys",
+    ] {
+        assert!(!run(args).status.success(), "{args}");
+        assert!(!s.0.join("log").exists(), "{args}");
+    }
+    for (file, reason) in [
+        ("metadata", "cannot include metadata"),
+        ("a.t.1.native.sql", "mixed foreign key"),
+    ] {
+        s.add(&[file]);
+        let out = run("--execute --port 3307 --login-path demo --foreign-keys");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(reason));
+        fs::remove_file(dir.join(file)).unwrap();
+    }
+    assert!(!s.0.join("log").exists());
+}
+
+#[test]
+fn foreign_key_export_rejects_parallel_or_duplicate_modes_before_output() {
+    let s = Sandbox::new();
+    let dir = s.0.join("out");
+    for flags in [
+        "--foreign-keys --threads 2 --allow-global-read-lock",
+        "--threads 2 --allow-global-read-lock --foreign-keys",
+        "--compress gzip --foreign-keys --foreign-keys",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mydumper-rs"))
+            .env_clear()
+            .arg(&dir)
+            .args(["--database", "a", "--port", "3307", "--rows-per-file", "1"])
+            .args(flags.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{flags}");
+        assert!(!dir.exists());
+    }
+}
+
+#[test]
 fn native_export_rejects_unsafe_names_and_existing_directories_offline() {
     let s = Sandbox::new();
     let run = |name: &str, db: &str| {

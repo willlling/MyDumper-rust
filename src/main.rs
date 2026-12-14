@@ -18,7 +18,7 @@ use std::{
 mod batch;
 
 const HELP: &str =
-    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--foreign-keys] [--threads 1..32]
+    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
 Default: validate files and compression and print the plan offline.
 Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
 
@@ -215,7 +215,16 @@ fn help() -> String {
     format!("{HELP}\n\nNative InnoDB restore on an exclusive target with MYLOADER_USER and MYLOADER_PASSWORD:\n\
     myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT\n\
     Start on an empty instance with --resumable. Keep the receipt outside the dump.\n\
-    --resume verifies committed rows before appending or reporting completion.")
+    --resume verifies committed rows before appending or reporting completion.\n\
+    For staged native restore or dry-run append --foreign-keys before optional --threads.")
+}
+
+fn strip_mode(opts: &[String], foreign: bool) -> Result<&[String], String> {
+    match opts {
+        [rest @ .., flag] if flag == "--foreign-keys" => Ok(rest),
+        _ if foreign => Err("expected --foreign-keys before optional --threads".into()),
+        _ => Ok(opts),
+    }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -226,6 +235,14 @@ fn run(args: &[String]) -> Result<(), String> {
     let Some((dir, opts)) = args.split_first() else {
         return Err(help());
     };
+    let foreign = opts.iter().any(|arg| arg == "--foreign-keys");
+    if foreign
+        && opts
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--batch-native" | "--resume" | "--resumable"))
+    {
+        return Err("--foreign-keys cannot use batch or resume".into());
+    }
     if dir.starts_with('-') {
         return Err(help());
     }
@@ -244,17 +261,13 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let (opts, threads) = match opts {
         [rest @ .., flag, n] if flag == "--threads" => (
-            rest,
+            strip_mode(rest, foreign)?,
             n.parse::<usize>()
                 .ok()
                 .filter(|v| (1..=32).contains(v))
                 .ok_or("--threads must be 1..32")?,
         ),
-        _ => (opts, 1),
-    };
-    let (opts, foreign) = match opts {
-        [rest @ .., flag] if flag == "--foreign-keys" => (rest, true),
-        _ => (opts, false),
+        _ => (strip_mode(opts, foreign)?, 1),
     };
     let target = match opts {
         [] => None,
@@ -264,8 +277,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 && p == "--port"
                 && l == "--login-path"
                 && plan::identifier(login)
-                && (extra.is_empty()
-                    || !foreign && matches!(extra, [s] if s == "--batch-native")) =>
+                && (extra.is_empty() || matches!(extra, [s] if s == "--batch-native")) =>
         {
             Some(Target {
                 port: port
