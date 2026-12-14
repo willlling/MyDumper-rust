@@ -34,3 +34,37 @@ fn incompatible_modes_fail_before_writing() {
         }
     }
 }
+
+#[test]
+fn help_describes_both_single_reader_modes() {
+    for flag in ["--help", "-h"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mydumper-rs"))
+            .env_clear()
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        for mode in ["--no-locks", "--backup-lock"] {
+            let mixed = Command::new(env!("CARGO_BIN_EXE_mydumper-rs"))
+                .env_clear()
+                .args([flag, mode])
+                .output()
+                .unwrap();
+            assert!(!mixed.status.success() && mixed.stdout.is_empty());
+        }
+        let help = String::from_utf8(out.stdout).unwrap();
+        for expected in [
+            "Usage: mydumper-rs",
+            "--rows-per-file",
+            "--compress",
+            "--threads",
+            "--allow-global-read-lock",
+            "--split-primary-key",
+            "--no-locks | --backup-lock",
+            "BACKUP_ADMIN",
+            "concurrent DML",
+        ] {
+            assert!(help.contains(expected), "{help}");
+        }
+    }
+}

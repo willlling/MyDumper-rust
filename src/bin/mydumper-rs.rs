@@ -486,9 +486,8 @@ fn finish(out: BufWriter<Stream<File>>) -> Result<()> {
 
 fn run(args: &[String]) -> Result<()> {
     let (args, snapshot) = Snapshot::parse(args);
-    if snapshot == Snapshot::Default && matches!(args,[s] if s=="--help"||s=="-h") {
+    if matches!(args,[s] if s=="--help"||s=="-h") {
         println!("{HELP}");
-        println!("Append --no-locks or --backup-lock for one reader, after optional compression.");
         return Ok(());
     }
     let [dir, d, db, p, port, r, rows, extra @ ..] = args else {
@@ -561,7 +560,12 @@ fn run(args: &[String]) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    match run(&args) {
+        Ok(()) if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") => {
+            println!("{}", snapshot::HELP);
+            ExitCode::SUCCESS
+        }
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

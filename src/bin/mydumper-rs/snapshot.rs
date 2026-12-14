@@ -1,5 +1,10 @@
 use super::{source, Conn, Queryable, Result};
 
+pub(super) const HELP: &str = "Single reader: append [--no-locks | --backup-lock] after optional compression instead of parallel options.
+  --no-locks     Use one consistent snapshot without a global read or instance lock.
+  --backup-lock  Hold LOCK INSTANCE FOR BACKUP during that snapshot (requires BACKUP_ADMIN).
+Both allow concurrent DML. Pause DDL and grant changes. See docs/snapshot.md for required grants.";
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Snapshot {
     Default,
@@ -12,6 +17,10 @@ impl Snapshot {
         let Some((flag, prefix)) = args.split_last() else {
             return (args, Self::Default);
         };
+        // Only recognize a suffix after a row limit or compression value.
+        if !matches!(prefix, [.., key, _] if key == "--rows-per-file" || key == "--compress") {
+            return (args, Self::Default);
+        }
         let mode = match flag.as_str() {
             "--no-locks" => Self::NoLocks,
             "--backup-lock" => Self::BackupLock,
