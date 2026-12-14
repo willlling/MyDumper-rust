@@ -176,6 +176,12 @@ fn run(args: &[String]) -> Result<(), String> {
         println!("{}", help());
         return Ok(());
     }
+    if args
+        .iter()
+        .any(|s| matches!(s.as_str(), "-B" | "--target-database"))
+    {
+        return resume::remap::run(args);
+    }
     let Some((dir, opts)) = args.split_first() else {
         return Err(help());
     };
@@ -244,6 +250,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => {
             if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {
+                println!("{}", resume::remap::HELP);
                 println!("\nOptional for trusted native InnoDB dumps on an exclusive target:\n\
                     myloader-rs DIRECTORY --execute --port PORT --login-path NAME --batch-native [--threads 1..32]\n\
                     Each batch commits independently. Discard the target on failure. No resume.");
