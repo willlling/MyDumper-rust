@@ -440,6 +440,7 @@ dependencies = [
  "flate2",
  "hex",
  "mysql",
+ "serde_json",
  "sha2",
  "zstd",
 ]

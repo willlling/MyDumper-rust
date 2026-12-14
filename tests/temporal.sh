@@ -84,7 +84,7 @@ temporal_test() {
         echo "$mode UTC comparison passed for 7 DDLs, 28 rows/chunks, epochs, defaults and ON UPDATE"
         temporal_sql "$target_port" 'DROP DATABASE moments'
     done
-    for fault in zero timestamp invalid default expression generated invisible json; do
+    for fault in zero timestamp invalid default expression generated invisible spatial; do
         case $fault in
             zero) ddl="(d DATE); INSERT INTO moments.bad VALUES ('0000-00-00')" ;;
             timestamp) ddl="(d TIMESTAMP NULL); INSERT INTO moments.bad VALUES ('0000-00-00 00:00:00')" ;;
@@ -93,7 +93,7 @@ temporal_test() {
             expression) ddl="(d DATE DEFAULT (CURRENT_DATE))" ;;
             generated) ddl="(d DATE, g DATE AS (d))" ;;
             invisible) ddl="(i INT, d TIMESTAMP INVISIBLE)" ;;
-            json) ddl="(d JSON)" ;;
+            spatial) ddl="(d POINT)" ;;
         esac
         temporal_sql "$source_port" "SET sql_mode='ALLOW_INVALID_DATES'; CREATE TABLE moments.bad $ddl"
         dir=$work/rejected-$fault

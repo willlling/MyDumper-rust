@@ -90,7 +90,7 @@ def packet(sock):
     return header + read(int.from_bytes(header[:3], "little"))
 
 
-def disconnect(port, fault, change=None):
+def disconnect(port, fault, change=None, *, committed=1):
     # No driver hooks. Relay unencrypted small MySQL packets, then withhold
     # the request or its actual OK response on this connection only.
     with listener() as proxy:
@@ -121,7 +121,7 @@ def disconnect(port, fault, change=None):
                         break
                     if fault == "ddl" and b"CREATE TABLE `bag`" in msg:
                         break
-                    if fault == "mid" and commits == 1 and b"INSERT INTO `bag`" in msg:
+                    if fault == "mid" and commits == committed and b"INSERT INTO `bag`" in msg:
                         upstream.sendall(msg)
                         assert packet(upstream)[4] == 0
                         reject(command(port), "lock unavailable")
@@ -588,10 +588,11 @@ def temporal_test(codec, suffix):
         print(expected)
 
 
-for mode, extension in [("plain", ""), ("gzip", ".gz"), ("zstd", ".zst")]:
-    with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
-        work = Path(directory)
-        test(mode, extension)
-    with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
-        work = Path(directory)
-        temporal_test(mode, extension)
+if __name__ == "__main__":
+    for mode, extension in [("plain", ""), ("gzip", ".gz"), ("zstd", ".zst")]:
+        with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
+            work = Path(directory)
+            test(mode, extension)
+        with tempfile.TemporaryDirectory(dir=Path("target").resolve()) as directory:
+            work = Path(directory)
+            temporal_test(mode, extension)

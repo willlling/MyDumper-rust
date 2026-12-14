@@ -11,3 +11,4 @@ zstd = "0.13"
 mysql = { version = "26", default-features = false, features = ["minimal-rust"] }
 sha2 = "0.10"
 hex = "0.4"
+serde_json = { version = "1", features = ["raw_value"] }

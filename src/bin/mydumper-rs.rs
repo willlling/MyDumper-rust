@@ -1,4 +1,5 @@
 use myloader_rs::compression::{Compression, Stream};
+use myloader_rs::native::{check_json, Native};
 use myloader_rs::{database, identifier, Plan, MAX_FILES};
 use mysql::{prelude::Queryable, Conn, OptsBuilder, Value};
 use std::{
@@ -31,6 +32,7 @@ fn source<T>(result: mysql::Result<T>) -> Result<T> {
 
 #[derive(Clone, Copy)]
 enum Column {
+    Native(Native),
     Numeric,
     Bytes,
     Temporal(Temporal),
@@ -99,9 +101,16 @@ impl Dump<'_> {
         let (_, ddl): (String, String) =
             source(c.query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`")))?
                 .ok_or("missing table")?;
-        type Metadata = (String, String, Option<String>, String, Option<String>);
+        type Metadata = (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        );
         let metadata: Vec<Metadata> = source(c.exec(
-            "SELECT column_name,data_type,character_set_name,extra,
+            "SELECT column_name,data_type,column_type,character_set_name,extra,
                     IF(data_type IN ('date','datetime','timestamp','time'),column_default,NULL)
              FROM information_schema.columns
              WHERE BINARY table_schema=? AND BINARY table_name=? ORDER BY ordinal_position",
@@ -114,7 +123,7 @@ impl Dump<'_> {
         let mut temporal = false;
         let mut names = Vec::new();
         let mut integers = Vec::new();
-        for (name, kind, charset, extra, default) in metadata {
+        for (name, kind, ty, charset, extra, default) in metadata {
             if let Some(ty) = Temporal::parse(&kind) {
                 if !identifier(&name) || !ty.metadata(default.as_deref(), &extra) {
                     return Err(
@@ -124,6 +133,18 @@ impl Dump<'_> {
                 temporal = true;
                 names.push(format!("`{name}`"));
                 columns.push(Column::Temporal(ty));
+                continue;
+            }
+            if matches!(kind.as_str(), "bit" | "year" | "json") {
+                let field = Native::parse(&ty).ok_or("unsupported native column type")?;
+                if !identifier(&name) || !matches!(extra.as_str(), "" | "DEFAULT_GENERATED") {
+                    return Err(format!("unsupported column in {t}").into());
+                }
+                if field == Native::Json {
+                    check_json(c, db, t, &name)?;
+                }
+                names.push(format!("`{name}`"));
+                columns.push(Column::Native(field));
                 continue;
             }
             if !identifier(&name) || !matches!(extra.as_str(), "" | "auto_increment") {
@@ -466,6 +487,16 @@ fn distribute<C: Send>(
 fn literal(out: &mut impl Write, value: &Value, column: Column) -> Result<()> {
     match (column, value) {
         (_, Value::NULL) => write!(out, "NULL")?,
+        (Column::Native(field), Value::Bytes(bytes)) => {
+            if !field.valid(bytes) {
+                return Err(format!("invalid {field:?} wire value").into());
+            }
+            match field {
+                Native::Year => out.write_all(bytes)?,
+                Native::Bit(_) => write!(out, "X'{}'", hex::encode(bytes))?,
+                Native::Json => write!(out, "_utf8mb4 X'{}'", hex::encode(bytes))?,
+            }
+        }
         (Column::Temporal(ty), Value::Bytes(bytes)) => {
             let text = std::str::from_utf8(bytes)?;
             if !ty.valid(text) {
