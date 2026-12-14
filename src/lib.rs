@@ -1,5 +1,4 @@
 pub mod compression;
-pub mod native;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,6 +6,8 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
+
+pub mod native;
 
 pub const MAX_FILES: usize = 100_000;
 const MANIFEST: &str = "mydumper-rs.manifest";
