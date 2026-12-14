@@ -40,11 +40,13 @@ expect_failure() {
 }
 
 source tests/temporal.sh
-start_server --default-time-zone=+09:00
+source tests/charset.sh
+start_server --default-time-zone=+09:00 --character-set-server=latin1
 source_server=$server
 temporal_port=$port
 server=
 start_server --default-time-zone=-07:00
+charset_test "$temporal_port" "$port"
 temporal_test "$temporal_port" "$port"
 stop_server
 docker rm -f "$source_server" >/dev/null
