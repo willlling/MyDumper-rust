@@ -1,4 +1,5 @@
 pub mod compression;
+pub mod foreign;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -78,12 +79,16 @@ impl Plan {
         written: usize,
         expected: Option<&[u8]>,
     ) -> io::Result<()> {
-        let plan = Self::inventory(dir, true).map_err(io::Error::other)?;
+        let plan = Self::inventory(dir, true, false).map_err(io::Error::other)?;
         if !plan.native || plan.files.len() != written {
             return Err(io::Error::other("unexpected output inventory"));
         }
-        plan.validate_streams(dir)?;
-        let bytes = plan.manifest(dir)?;
+        plan.write_manifest(dir, expected)
+    }
+
+    fn write_manifest(&self, dir: &Path, expected: Option<&[u8]>) -> io::Result<()> {
+        self.validate_streams(dir)?;
+        let bytes = self.manifest(dir)?;
         if expected.is_some_and(|target| target != bytes) {
             return Err(io::Error::other(
                 "reconstructed manifest or SHA-256 mismatch",
@@ -95,7 +100,35 @@ impl Plan {
     }
 
     pub fn scan(dir: &Path) -> Result<Self, String> {
-        let mut plan = Self::inventory(dir, false)?;
+        Self::scan_mode(dir, false)
+    }
+
+    pub fn scan_foreign(dir: &Path) -> Result<(Self, foreign::ForeignKeys), String> {
+        let plan = Self::scan_mode(dir, true)?;
+        let keys = foreign::ForeignKeys::read(dir, &plan)?;
+        Ok((plan, keys))
+    }
+
+    pub fn seal_foreign(
+        dir: &Path,
+        written: usize,
+        verify: impl FnOnce(
+            &foreign::ForeignKeys,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let plan = Self::inventory(dir, true, true)?;
+        if plan.files.len() != written {
+            return Err("unexpected output inventory".into());
+        }
+        let keys = foreign::ForeignKeys::read(dir, &plan)?;
+        verify(&keys)?;
+        plan.write_manifest(dir, None)?;
+        fs::remove_file(dir.join("dump.partial"))?;
+        Ok(())
+    }
+
+    fn scan_mode(dir: &Path, foreign: bool) -> Result<Self, String> {
+        let mut plan = Self::inventory(dir, false, foreign)?;
         if plan.native {
             let expected = plan.manifest(dir).map_err(|e| e.to_string())?;
             let mut actual = Vec::new();
@@ -136,7 +169,7 @@ impl Plan {
         Ok(bytes)
     }
 
-    fn inventory(dir: &Path, sealing: bool) -> Result<Self, String> {
+    fn inventory(dir: &Path, sealing: bool, foreign: bool) -> Result<Self, String> {
         let mut files = BTreeMap::new();
         let mut native = false;
         let mut metadata = false;
@@ -165,8 +198,16 @@ impl Plan {
             if files.len() >= MAX_FILES {
                 return Err(format!("more than {MAX_FILES} SQL files"));
             }
+            let logical = if foreign {
+                let stem = sql_name(&name)
+                    .strip_suffix(".fk.native.sql")
+                    .ok_or("requires --foreign-keys native files only")?;
+                format!("{stem}.native.sql")
+            } else {
+                name.clone()
+            };
             let step =
-                parse(&name).ok_or_else(|| format!("unsupported or invalid file: {name:?}"))?;
+                parse(&logical).ok_or_else(|| format!("unsupported or invalid file: {name:?}"))?;
             match &step {
                 Step::Database(db) if !database(db) => {
                     return Err(format!("reserved database: {db}"))

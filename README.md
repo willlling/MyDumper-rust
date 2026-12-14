@@ -3,8 +3,8 @@
 `myloader-rs` is an independent Rust loader for a small subset of
 MyDumper directory backups. The filename conventions and phase ordering come
 from the [MyDumper project's Restore Stages documentation](https://mydumper.github.io/mydumper/docs/html/restore_stages.html).
-This is an unofficial implementation. It does not rewrite DDL or emulate all
-MyLoader stages.
+This is an unofficial implementation. For native InnoDB databases with
+foreign keys, see [staged foreign key restore](docs/foreign-keys.md).
 
 ## Export one database with mydumper-rs
 
@@ -58,7 +58,7 @@ for metadata visibility. Use an isolated test account with no partial
 revokes or object filtering. These are broad privileges. Use matching
 server versions, case-sensitive schema names and ordinary standalone
 InnoDB tables with the ASCII name rules below for databases, tables and
-columns. Views, triggers, events, stored routines, foreign keys, other
+columns. By default views, triggers, events, stored routines, foreign keys, other
 engines and generated or invisible columns are rejected. Server accounts,
 grants, external tablespaces and other server configuration are outside
 the backup. DDL is copied from SHOW CREATE and must be trusted and

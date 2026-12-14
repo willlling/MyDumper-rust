@@ -1,7 +1,11 @@
 use myloader_rs as plan;
 mod resume;
 
-use plan::{compression::input, Plan};
+use plan::{
+    compression::input,
+    foreign::{ForeignKeys, VISIBLE},
+    Plan,
+};
 use std::{
     env,
     io::{self, Read},
@@ -14,7 +18,7 @@ use std::{
 mod batch;
 
 const HELP: &str =
-    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
+    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--foreign-keys] [--threads 1..32]
 Default: validate files and compression and print the plan offline.
 Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
 
@@ -74,7 +78,27 @@ impl Target<'_> {
         Ok(())
     }
 
-    fn restore(&self, dir: &Path, plan: &Plan, threads: usize) -> Result<(), String> {
+    fn query(&self, sql: &str) -> Result<String, String> {
+        let output = self
+            .client()
+            .arg("--execute")
+            .arg(sql)
+            .stdout(Stdio::piped())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("foreign key operation failed".into());
+        }
+        String::from_utf8(output.stdout).map_err(|_| "invalid catalog output".into())
+    }
+
+    fn restore(
+        &self,
+        dir: &Path,
+        plan: &Plan,
+        threads: usize,
+        foreign: Option<&ForeignKeys>,
+    ) -> Result<(), String> {
         if self.batch && !plan.is_native() {
             return Err("--batch-native requires a native dump".into());
         }
@@ -84,16 +108,35 @@ impl Target<'_> {
             Default::default()
         };
         self.check_empty()?;
+        if foreign.is_some() && self.query(VISIBLE)?.trim() != "1" {
+            return Err("insufficient foreign key catalog visibility or unsupported target".into());
+        }
         for (name, db) in plan.schemas() {
-            self.send(dir, name, db, None)?;
+            self.send(
+                dir,
+                name,
+                db,
+                None,
+                foreign
+                    .and_then(|k| k.schemas.get(name))
+                    .map(String::as_str),
+            )?;
         }
         load_tables(plan.tables(), threads, |db, name| {
             let batch = self
                 .batch
                 .then(|| batch::Batch::check(self, db, name, dir, &schemas))
                 .transpose()?;
-            self.send(dir, name, Some(db), batch)
-        })
+            self.send(dir, name, Some(db), batch, None)
+        })?;
+        if let Some(keys) = foreign {
+            for sql in keys.alters() {
+                self.query(&sql).map_err(|_| "foreign key ALTER failed")?;
+            }
+            keys.verify(self.query(&keys.query())?.lines())?;
+            println!("foreign keys verified");
+        }
+        Ok(())
     }
 
     fn send(
@@ -102,8 +145,12 @@ impl Target<'_> {
         name: &str,
         db: Option<&str>,
         batch: Option<batch::Batch>,
+        schema: Option<&str>,
     ) -> Result<(), String> {
-        let mut file = input(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        let mut file: Box<dyn Read + '_> = match schema {
+            Some(sql) => Box::new(sql.as_bytes()),
+            None => input(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?,
+        };
         let mut cmd = self.client();
         if let Some(db) = db {
             cmd.arg(format!("--database={db}"));
@@ -205,6 +252,10 @@ fn run(args: &[String]) -> Result<(), String> {
         ),
         _ => (opts, 1),
     };
+    let (opts, foreign) = match opts {
+        [rest @ .., flag] if flag == "--foreign-keys" => (rest, true),
+        _ => (opts, false),
+    };
     let target = match opts {
         [] => None,
         [flag] if flag == "--dry-run" => None,
@@ -213,7 +264,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 && p == "--port"
                 && l == "--login-path"
                 && plan::identifier(login)
-                && (extra.is_empty() || matches!(extra, [s] if s == "--batch-native")) =>
+                && (extra.is_empty()
+                    || !foreign && matches!(extra, [s] if s == "--batch-native")) =>
         {
             Some(Target {
                 port: port
@@ -228,13 +280,27 @@ fn run(args: &[String]) -> Result<(), String> {
         _ => return Err(help()),
     };
     let dir = Path::new(dir);
-    let plan = Plan::scan(dir)?;
+    let (plan, keys) = if foreign {
+        let (p, k) = Plan::scan_foreign(dir)?;
+        println!("{} deferred foreign keys", k.alters().count());
+        (p, Some(k))
+    } else {
+        (Plan::scan(dir)?, None)
+    };
     if target.is_none() {
         println!("dry run (offline)");
     }
     plan.describe();
     if let Some(target) = target {
-        target.restore(dir, &plan, threads)?;
+        target
+            .restore(dir, &plan, threads, keys.as_ref())
+            .map_err(|e| {
+                if foreign {
+                    format!("{e}. Discard any partial target before retrying")
+                } else {
+                    e
+                }
+            })?;
     }
     Ok(())
 }
