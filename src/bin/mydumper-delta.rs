@@ -27,7 +27,7 @@ fn inventory(dir: &Path) -> Result<Names> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let meta = entry.metadata()?;
-        if !meta.is_file() || names.len() >= MAX_FILES + 2 {
+        if !meta.is_file() || names.len() >= MAX_FILES + 3 {
             return Err("unexpected entry or too many files".into());
         }
         #[cfg(unix)]
@@ -70,9 +70,11 @@ struct Index<'a> {
 // the shared native validator to reproduce the exact manifest before publish.
 fn index(data: &str) -> Result<Index<'_>> {
     let mut lines = data.lines();
-    if lines.next() != Some("mydumper-rs v1 sha256") {
-        return Err("expected native v1 manifest".into());
-    }
+    let metadata = match lines.next() {
+        Some("mydumper-rs v1 sha256") => false,
+        Some("mydumper-rs v2 sha256") => true,
+        _ => return Err("expected native manifest".into()),
+    };
     let mut files = BTreeMap::new();
     let mut db = None;
     let end = lines.next_back().ok_or("missing footer")?;
@@ -89,11 +91,12 @@ fn index(data: &str) -> Result<Index<'_>> {
             || hash.len() != 64
             || !hash.bytes().all(|b| b.is_ascii_hexdigit())
             || size == 0
-            || !sql.ends_with(".native.sql")
+            || !(sql.ends_with(".native.sql")
+                || (metadata && name == "metadata" && size <= 1_048_576 && files.is_empty()))
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            || files.len() >= MAX_FILES
+            || files.len() >= MAX_FILES + usize::from(metadata)
             || files.insert(name, Entry { hash, size }).is_some()
         {
             return Err("invalid native entry".into());
@@ -104,7 +107,7 @@ fn index(data: &str) -> Result<Index<'_>> {
             }
         }
     }
-    if end != format!("complete {}", files.len()) {
+    if metadata != files.contains_key("metadata") || end != format!("complete {}", files.len()) {
         return Err("invalid manifest footer".into());
     }
     Ok(Index {
@@ -219,7 +222,11 @@ fn run(pack: bool, base: &Path, second: &Path, out: &Path) -> Result<()> {
         write(out, TARGET, target_text.as_bytes())?;
         write(out, SEAL, seal.as_bytes())?;
     } else {
-        Plan::write_pending_manifest(out, new.files.len(), Some(target_text.as_bytes()))?;
+        Plan::write_pending_manifest(
+            out,
+            new.files.len() - usize::from(new.files.contains_key("metadata")),
+            Some(target_text.as_bytes()),
+        )?;
     }
     dir.sync_all()?;
     fs::remove_file(out.join(PARTIAL))?;

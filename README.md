@@ -117,7 +117,9 @@ Only use this on a standalone MySQL 8 instance where you can pause writes
 FLUSH_TABLES privilege for [FLUSH TABLES WITH READ LOCK](https://dev.mysql.com/doc/refman/8.0/en/flush.html).
 Long statements can delay acquisition and writes can queue even while it
 waits. Keep DDL and grant changes frozen from before startup through exit.
-The lock covers row snapshot creation only, so the same metadata and
+For optional [binlog, GTID and replica coordinates](docs/snapshot-position.md),
+append `--snapshot-position local` or see the restricted replica mode there.
+The lock covers row snapshot creation and any requested position read, so the same metadata and
 AUTO_INCREMENT limitations apply. Never route connections through a proxy
 or across replicas.
 
@@ -175,7 +177,7 @@ For example, `shop.items.00000.native.sql.gz` is the first gzip chunk. The expor
 Keep failed output for inspection only and retry with a new path.
 `dump.partial` remains until the last step. After commit, the exporter
 reads back the files and writes `mydumper-rs.manifest` with a version 1
-header, SHA-256 and length of the stored bytes (including compression),
+header by default, SHA-256 and length of the stored bytes (including compression),
 and exact filename per SQL file in plan order,
 then a completion record with the count. Dry run and execution both
 rebuild and compare this inventory before starting any client. Missing
@@ -301,7 +303,7 @@ indexing, cross-file session state or SQL sandbox.
 
 ## Resume native InnoDB data chunks
 
-Use one **trusted, immutable, complete** native v1 dump from
+Use one **trusted, immutable, complete** native v1 or v2 dump from
 `mydumper-rs`. Plain `.native.sql`, gzip `.native.sql.gz` and zstd
 `.native.sql.zst` use the same commands below. Leave filenames and stored
 bytes intact, including for completed chunks. Recompression changes the

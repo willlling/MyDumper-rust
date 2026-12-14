@@ -308,18 +308,25 @@ impl Dump<'_> {
         Ok(names)
     }
 
-    fn export(&self, opts: OptsBuilder, threads: usize, split: bool) -> Result<()> {
+    fn export(
+        &self,
+        opts: OptsBuilder,
+        threads: usize,
+        split: bool,
+        capture: Option<Capture>,
+    ) -> Result<()> {
         let mut readers = Vec::new();
         for _ in 0..threads {
             let mut reader = source(Conn::new(opts.clone()))?;
             Self::prepare(&mut reader)?;
             readers.push(reader);
         }
-        if threads == 1 {
+        let metadata = if threads == 1 {
             source(readers[0].query_drop(SNAPSHOT))?;
+            None
         } else {
-            synchronize(opts, &mut readers)?;
-        }
+            synchronize(opts, &mut readers, capture)?
+        };
         let tables = self.catalog(&mut readers[0])?;
         let counts = if split {
             tables
@@ -343,10 +350,18 @@ impl Dump<'_> {
         for (name, count) in tables.iter().zip(counts) {
             println!("{name}: {count} rows");
         }
-        Plan::seal(self.dir, self.written.load(Ordering::Relaxed))?;
+        Plan::seal_snapshot(
+            self.dir,
+            self.written.load(Ordering::Relaxed),
+            metadata.as_deref(),
+        )?;
         Ok(())
     }
 }
+
+#[path = "mydumper-rs/position.rs"]
+mod position;
+use position::Capture;
 
 const SNAPSHOT: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
 const LOCK_BUDGET: Duration = Duration::from_secs(5);
@@ -378,7 +393,11 @@ fn bounded(opts: OptsBuilder, timeout: Duration) -> OptsBuilder {
 // Pre-connect even the watchdog before FTWRL. A socket timeout alone doesn't
 // interrupt a server still waiting for tables to flush. Keep the lock session
 // alive until the watchdog has finished targeting its connection ID.
-fn synchronize(opts: OptsBuilder, readers: &mut [Conn]) -> Result<()> {
+fn synchronize(
+    opts: OptsBuilder,
+    readers: &mut [Conn],
+    capture: Option<Capture>,
+) -> Result<Option<String>> {
     let opts = bounded(opts, LOCK_BUDGET);
     let mut owner = source(Conn::new(opts.clone()))?;
     let mut watchdog = source(Conn::new(opts))?;
@@ -397,7 +416,7 @@ fn synchronize(opts: OptsBuilder, readers: &mut [Conn]) -> Result<()> {
             }
             Ok(())
         });
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Option<String>> {
             source(owner.query_drop("FLUSH TABLES WITH READ LOCK"))?;
             for reader in readers {
                 if Instant::now() >= deadline {
@@ -405,21 +424,22 @@ fn synchronize(opts: OptsBuilder, readers: &mut [Conn]) -> Result<()> {
                 }
                 source(reader.query_drop(SNAPSHOT))?;
             }
+            let metadata = capture.map(|mode| mode.read(&mut owner)).transpose()?;
             // A lost lock session invalidates the whole boundary. No reconnect.
             source(owner.query_drop("UNLOCK TABLES"))?;
             if Instant::now() >= deadline {
                 return Err("snapshot synchronization timed out".into());
             }
-            Ok(())
+            Ok(metadata)
         })();
         if result.is_ok() {
             let _ = done.send(());
         }
         drop(done);
         let status = timer.join().map_err(|_| "snapshot watchdog failed")?;
-        result?;
+        let metadata = result?;
         status?;
-        Ok(())
+        Ok(metadata)
     })
 }
 
@@ -494,7 +514,7 @@ fn finish(out: BufWriter<Stream<File>>) -> Result<()> {
 
 fn run(args: &[String]) -> Result<()> {
     if matches!(args,[s] if s=="--help"||s=="-h") {
-        println!("{HELP}");
+        println!("{HELP}\nAppend --snapshot-position local|replica only with --threads and --allow-global-read-lock.");
         return Ok(());
     }
     let [dir, d, db, p, port, r, rows, extra @ ..] = args else {
@@ -529,7 +549,11 @@ fn run(args: &[String]) -> Result<()> {
         }
         _ => (Compression::Plain, extra),
     };
+    let (extra, capture) = Capture::parse(extra)?;
     let (threads, split) = parallelism(extra)?;
+    if capture.is_some() && threads == 1 {
+        return Err("snapshot position requires --threads 2..16 --allow-global-read-lock".into());
+    }
     let dir = Path::new(dir);
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -559,7 +583,7 @@ fn run(args: &[String]) -> Result<()> {
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
     }
-    .export(opts, threads, split)
+    .export(opts, threads, split, capture)
 }
 
 fn main() -> ExitCode {
