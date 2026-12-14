@@ -25,6 +25,12 @@ jobs:
           echo '067ac512ae2db2a888e8cc9755adfb817976d041f0daee3d480e1f7002dd4fba  mydumper.deb' | sha256sum -c -
           sudo apt-get update
           sudo apt-get install -y mysql-client-8.0 zstd ./mydumper.deb
+      - name: Exercise the export guard on a private MySQL server
+        run: |
+          sudo apt-get install -y mysql-server-core-8.0
+          apt-get download mysql-server-core-8.0
+          dpkg-deb -x mysql-server-core-8.0_*.deb "$RUNNER_TEMP/guard"
+          PATH="$RUNNER_TEMP/guard/usr/sbin:$PATH" python3 -u tests/query_guard.py
       - name: Reconstruct and restore a native delta on two MySQL 8 servers
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: bash tests/delta-mysql8.sh

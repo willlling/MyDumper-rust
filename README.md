@@ -112,6 +112,10 @@ options in this order. The reader count must be 2–16.
 cargo run --locked --bin mydumper-rs -- parallel-backup --database shop --port 3306 --rows-per-file 10000 --threads 4 --allow-global-read-lock
 ```
 
+To check for long statements across the instance before requesting the lock,
+append [`--long-query-guard 30` and optionally `--long-query-wait 10`](docs/query-guard.md).
+This requires a direct global PROCESS grant.
+
 Only use this on a standalone MySQL 8 instance where you can pause writes
 **across all databases**. The account also needs RELOAD or the applicable
 FLUSH_TABLES privilege for [FLUSH TABLES WITH READ LOCK](https://dev.mysql.com/doc/refman/8.0/en/flush.html).
