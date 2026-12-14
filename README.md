@@ -6,6 +6,10 @@ from the [MyDumper project's Restore Stages documentation](https://mydumper.gith
 This is an unofficial implementation. It does not rewrite DDL or emulate all
 MyLoader stages.
 
+See [Connection options](docs/connections.md) for verified TCP with optional
+client certificates, Unix sockets and private configuration files. The
+examples below use the original local defaults.
+
 ## Export one database with mydumper-rs
 
 Use a trusted, isolated MySQL 8 source on loopback TCP (no TLS) and a new
@@ -255,7 +259,7 @@ bypass validation.
 
 ## Execute on a fresh disposable instance only
 
-Use a dedicated, empty, isolated MySQL 8 server bound to loopback, with no
+Use a dedicated, empty, isolated MySQL 8 server with no
 concurrent writers. Never target an existing deployment. Review every SQL
 file first. SQL runs verbatim with the account's privileges and could select
 another database or destroy data. Use an account restricted to the intended
@@ -282,7 +286,7 @@ Each active stream needs its own decoder buffers and client connection.
 Use the option order shown. Login path names follow the identifier rules
 above. The loader passes no password, removes MYSQL_PWD and uses
 `--no-defaults` (MySQL still reads login paths, including default groups).
-It forces TCP to 127.0.0.1 and disables reconnect and local infile.
+This example forces TCP to 127.0.0.1. All restores using the client disable reconnect and local infile.
 
 Before sending SQL, a read-only query must report zero visible non-system
 schemas. This guard cannot detect hidden schemas, a misconfigured login path
@@ -311,8 +315,7 @@ splice files from a new export into an old snapshot. An interrupted export
 needs a fresh full export. SHA-256 detects changes but cannot establish
 provenance. Review the SHOW CREATE statements before executing them.
 
-Start with a fresh, exclusive, standalone MySQL 8 target on loopback
-(TCP without TLS). Use a private directory outside the dump for a new
+Start with a fresh, exclusive, standalone MySQL 8 target. Use a private directory outside the dump for a new
 receipt. Configure the target account with direct SHOW DATABASES for
 inventory visibility (global SELECT also works) and CREATE, SELECT and
 INSERT on the dump database and `_myloader_rs_v1`. Escape underscores

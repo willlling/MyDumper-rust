@@ -1,4 +1,5 @@
 pub mod compression;
+pub mod connection;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
