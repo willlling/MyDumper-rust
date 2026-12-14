@@ -24,6 +24,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 mod temporal;
 use temporal::{Temporal, UTC};
 
+#[path = "mydumper-rs/charset.rs"]
+mod charset;
+
 // Never forward driver diagnostics (which can include SQL or account details).
 fn source<T>(result: mysql::Result<T>) -> Result<T> {
     result.map_err(|_| "MySQL source operation failed".into())
@@ -33,11 +36,13 @@ fn source<T>(result: mysql::Result<T>) -> Result<T> {
 enum Column {
     Numeric,
     Bytes,
+    Text,
     Temporal(Temporal),
 }
 
 struct Table {
     list: String,
+    check: String,
     columns: Vec<Column>,
     temporal: bool,
     integers: Vec<String>,
@@ -110,6 +115,7 @@ impl Dump<'_> {
         if metadata.is_empty() {
             return Err("missing columns".into());
         }
+        let mut checks = charset::Checks::default();
         let mut columns = Vec::new();
         let mut temporal = false;
         let mut names = Vec::new();
@@ -139,14 +145,14 @@ impl Dump<'_> {
                 "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
                     Column::Bytes
                 }
-                "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
-                    if charset.as_deref() == Some("utf8mb4") =>
-                {
-                    Column::Bytes
+                "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => {
+                    checks.add(&name, charset.as_deref().ok_or("missing text charset")?)?;
+                    Column::Text
                 }
                 _ => return Err(format!("unsupported type or charset in {t}").into()),
             });
         }
+        let check = checks.projection(c, db, t)?;
         // Each schema and data file is sent through a separate mysql session.
         let ddl = if temporal {
             format!("{UTC}\nSET SESSION explicit_defaults_for_timestamp=1;\n{ddl}")
@@ -155,6 +161,7 @@ impl Dump<'_> {
         };
         self.schema(&format!(".{t}-schema"), &ddl)?;
         Ok(Table {
+            check,
             list: names.join(","),
             columns,
             temporal,
@@ -215,16 +222,28 @@ impl Dump<'_> {
         first: usize,
     ) -> Result<usize> {
         let db = self.db;
-        let Table { list, columns, .. } = table;
+        let Table {
+            list,
+            columns,
+            check,
+            ..
+        } = table;
         let insert = format!("INSERT INTO `{t}` ({list}) VALUES (");
         let mut chunk = None;
         let mut count = 0;
+        if !check.is_empty() {
+            source(c.query_drop("SET character_set_results=binary"))?;
+        }
         // Text protocol returns exact decimal/integer bytes, including unsigned BIGINT.
-        for row in source(c.query_iter(format!("SELECT {list} FROM `{db}`.`{t}`{suffix}")))? {
+        for row in source(c.query_iter(format!("SELECT {list}{check} FROM `{db}`.`{t}`{suffix}")))?
+        {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err("parallel export cancelled".into());
             }
             let row = source(row)?;
+            if !check.is_empty() && !matches!(&row[columns.len()], Value::Bytes(b) if b == b"1") {
+                return Err(format!("lossy text value in {t}").into());
+            }
             if chunk.is_none() {
                 let mut out = self.create(&format!(".{t}.{:05}", first + count / self.rows))?;
                 if table.temporal {
@@ -245,6 +264,9 @@ impl Dump<'_> {
             if count % self.rows == 0 {
                 finish(chunk.take().unwrap())?;
             }
+        }
+        if !check.is_empty() {
+            source(c.query_drop("SET character_set_results=utf8mb4"))?;
         }
         if let Some(out) = chunk {
             finish(out)?;
@@ -292,6 +314,7 @@ impl Dump<'_> {
         if unsupported != Some(0) {
             return Err("unsupported trigger, routine, event or foreign key".into());
         }
+        charset::catalog(c, db)?;
         self.schema("-schema-create", &ddl)?;
         let tables: Vec<(String, String, Option<String>)> = source(c.exec(
             "SELECT table_name,table_type,engine FROM information_schema.tables
@@ -473,7 +496,9 @@ fn literal(out: &mut impl Write, value: &Value, column: Column) -> Result<()> {
             }
             write!(out, "'{text}'")?;
         }
-        (Column::Bytes, Value::Bytes(bytes)) => write!(out, "X'{}'", hex::encode(bytes))?,
+        (Column::Text | Column::Bytes, Value::Bytes(bytes)) => {
+            write!(out, "X'{}'", hex::encode(bytes))?
+        }
         (Column::Numeric, Value::Bytes(bytes))
             if !bytes.is_empty()
                 && bytes
