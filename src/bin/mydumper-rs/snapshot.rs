@@ -40,11 +40,13 @@ impl Snapshot {
             let grants: Option<u64> = source(c.query_first(
                 "SELECT COUNT(DISTINCT privilege_type)
                  FROM information_schema.user_privileges
-                 WHERE REPLACE(grantee, CHAR(39), '')=CURRENT_USER()
+                 WHERE BINARY grantee=CONCAT(CHAR(39),
+                   REPLACE(CURRENT_USER(),'@',CONCAT(CHAR(39),'@',CHAR(39))),CHAR(39))
+                 AND @@partial_revokes=0
                  AND privilege_type IN ('SELECT','TRIGGER','EVENT')",
             ))?;
             if grants != Some(3) {
-                return Err("requires direct global SELECT, TRIGGER and EVENT privileges".into());
+                return Err("requires direct global SELECT, TRIGGER and EVENT privileges without partial revokes".into());
             }
             return Ok(());
         }

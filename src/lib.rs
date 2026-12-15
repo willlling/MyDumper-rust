@@ -1,5 +1,6 @@
 pub mod compression;
 pub mod connection;
+pub mod triggers;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +24,7 @@ enum Step {
     Data(String, String, u64),
 }
 
+#[derive(Default)]
 pub struct Plan {
     files: BTreeMap<Step, String>,
     metadata: bool,

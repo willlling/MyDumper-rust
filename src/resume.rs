@@ -12,6 +12,7 @@ use std::{
 
 pub mod remap;
 mod temporal;
+pub mod triggers;
 mod verify;
 use temporal::{Layout, EXPLICIT, UTC};
 
@@ -189,7 +190,7 @@ impl<'a> Backup<'a> {
         Ok(())
     }
 
-    fn initialize(&self, c: &mut Conn, plan: &Plan) -> Result<()> {
+    fn create_tables(&self, c: &mut Conn, plan: &Plan) -> Result<()> {
         let db = self.db;
         for (name, schema) in plan.schemas() {
             let body = self.schema(name)?;
@@ -202,6 +203,11 @@ impl<'a> Backup<'a> {
                 sql(c.query_drop(format!("USE `{db}`")))?;
             }
         }
+        Ok(())
+    }
+
+    fn initialize(&self, c: &mut Conn, plan: &Plan) -> Result<()> {
+        self.create_tables(c, plan)?;
         sql(c.query_drop("CREATE DATABASE _myloader_rs_v1"))?;
         sql(c.query_drop(LEDGER))
     }

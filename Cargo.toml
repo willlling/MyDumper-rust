@@ -6,6 +6,8 @@ default-run = "myloader-rs"
 publish = false
 
 [dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 flate2 = "1"
 zstd = "0.13"
