@@ -11,6 +11,9 @@ See [Connection options](docs/connections.md) for verified TCP with optional
 client certificates, Unix sockets and private configuration files. The
 examples below use the original local defaults.
 
+For an exclusive socket-only instance, [replace named InnoDB tables](docs/swap.md)
+with `--replace-tables`. Each original remains under a required new name.
+
 ## Export one database with mydumper-rs
 
 Use a trusted, isolated MySQL 8 source on loopback TCP (no TLS) and a new

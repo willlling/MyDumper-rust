@@ -247,6 +247,9 @@ fn run(args: &[String]) -> Result<(), String> {
     if dir.starts_with('-') {
         return Err(help());
     }
+    if opts.iter().any(|arg| arg == "--replace-tables") {
+        return resume::swap::run(args);
+    }
     let (connection, opts) = match opts {
         [execute, rest @ ..] if execute == "--execute" => {
             let (connection, rest) = plan::connection::Connection::parse(rest)?;
@@ -326,6 +329,7 @@ fn main() -> ExitCode {
                 println!("\nOptional for trusted native InnoDB dumps on an exclusive target:\n\
                     myloader-rs DIRECTORY --execute --port PORT --login-path NAME --batch-native [--threads 1..32]\n\
                     Each batch commits independently. Discard the target on failure. No resume.");
+                println!("{}", resume::swap::HELP);
             }
             ExitCode::SUCCESS
         }

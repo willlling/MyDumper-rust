@@ -5,13 +5,13 @@ use mysql::{prelude::Queryable, Conn, Value};
 use sha2::{Digest, Sha256};
 
 #[derive(Default, PartialEq, Eq)]
-struct Bag {
+pub(super) struct Bag {
     count: u64,
     sum: [u8; 32],
 }
 
 impl Bag {
-    fn add(&mut self, row: Sha256) -> Result<()> {
+    pub(super) fn add(&mut self, row: Sha256) -> Result<()> {
         self.count = self.count.checked_add(1).ok_or("row count overflow")?;
         // Little-endian addition modulo 2^256. Equal rows add repeatedly.
         let mut carry = 0u16;
@@ -24,7 +24,7 @@ impl Bag {
     }
 }
 
-fn field(row: &mut Sha256, value: Option<&[u8]>) {
+pub(super) fn field(row: &mut Sha256, value: Option<&[u8]>) {
     match value {
         None => row.update([0]),
         Some(bytes) => {
@@ -35,7 +35,7 @@ fn field(row: &mut Sha256, value: Option<&[u8]>) {
     }
 }
 
-fn native_row(seed: &Sha256, line: &str, prefix: &str) -> Result<Sha256> {
+pub(super) fn native_row(seed: &Sha256, line: &str, prefix: &str) -> Result<Sha256> {
     // Preflight has checked the grammar and the reader rechecks the stored hash.
     let values = line
         .strip_prefix(prefix)
