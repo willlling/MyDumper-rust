@@ -12,9 +12,14 @@ jobs:
         mysql: ['8.0', '8.4']
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: previous
+      - run: cargo build --locked --manifest-path previous/Cargo.toml --bin myloader-rs
       - run: cargo build --locked
       - name: Restore and exercise private MySQL triggers
         run: |
           sudo apt-get update
           sudo apt-get install -y mysql-client-8.0
-          python3 -u tests/triggers.py ${{ matrix.mysql }}
+          OLD_LOADER=previous/target/debug/myloader-rs python3 -u tests/triggers.py ${{ matrix.mysql }}
