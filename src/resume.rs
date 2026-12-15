@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+pub mod append;
 pub mod remap;
 mod temporal;
 mod verify;
@@ -309,7 +310,7 @@ fn insert(line: &str, t: &str) -> bool {
 fn stable_ddl(ddl: &str) -> String {
     if let Some((head, tail)) = ddl.split_once("\n) ENGINE=InnoDB AUTO_INCREMENT=") {
         if let Some((number, options)) = tail.split_once(' ') {
-            if number.bytes().all(|b| b.is_ascii_digit()) {
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
                 return format!("{head}\n) ENGINE=InnoDB {options}");
             }
         }

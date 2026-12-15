@@ -589,3 +589,39 @@ fn stripped_or_swapped_compression_suffix_never_starts_mysql() {
         assert!(!s.0.join("log").exists());
     }
 }
+
+#[test]
+fn append_is_explicit_serial_and_native_only() {
+    let s = Sandbox::new();
+    let base = [
+        "fixtures/shop",
+        "--execute",
+        "--port",
+        "3307",
+        "--append-native",
+    ];
+    let out = s.cli().args(base).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("sealed native dump"));
+    for extra in [
+        "--threads 1",
+        "--resume receipt",
+        "--resumable receipt",
+        "--batch-native",
+        "--login-path test",
+        "--foreign-keys",
+        "--dry-run",
+        "-B copy",
+        "--append-native",
+    ] {
+        let out = s
+            .cli()
+            .args(base)
+            .args(extra.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"));
+    }
+    assert!(!s.0.join("log").exists());
+}
