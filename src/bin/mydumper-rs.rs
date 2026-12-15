@@ -22,6 +22,8 @@ Reads MYDUMPER_USER and MYDUMPER_PASSWORD unless using --defaults-file.";
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[path = "mydumper-rs/guard.rs"]
+mod guard;
 #[path = "mydumper-rs/temporal.rs"]
 mod temporal;
 use temporal::{Temporal, UTC};
@@ -67,6 +69,7 @@ fn ranges(min: i128, max: i128, readers: usize) -> Vec<KeyRange> {
 }
 
 struct Dump<'a> {
+    guard: Option<guard::Guard>,
     dir: &'a Path,
     db: &'a str,
     rows: usize,
@@ -338,9 +341,14 @@ impl Dump<'_> {
         capture: Option<Capture>,
     ) -> Result<()> {
         let mut readers = Vec::new();
-        for _ in 0..threads {
+        for i in 1..=threads {
             let mut reader = source(Conn::new(opts.clone()))?;
             Self::prepare(&mut reader)?;
+            // Sample once all readers are ready, before either control
+            // connection is opened. Keep the reader I/O timeouts unchanged.
+            if let Some(guard) = self.guard.filter(|_| i == threads) {
+                guard.check(opts.clone())?;
+            }
             readers.push(reader);
         }
         let metadata = if threads == 1 {
@@ -567,6 +575,7 @@ fn run(args: &[String]) -> Result<()> {
         .ok()
         .filter(|&n| n > 0)
         .ok_or("invalid rows per file")?;
+    let (extra, guard) = guard::Guard::parse(extra)?;
     let (compression, extra) = match extra {
         [flag, mode, rest @ ..] if flag == "--compress" => {
             let compression = match mode.as_str() {
@@ -584,6 +593,9 @@ fn run(args: &[String]) -> Result<()> {
         return Err("snapshot position requires --threads 2..16 --allow-global-read-lock".into());
     }
     let dir = Path::new(dir);
+    if guard.is_some() && threads == 1 {
+        return Err("long query guard requires --threads 2..16 --allow-global-read-lock".into());
+    }
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -596,6 +608,7 @@ fn run(args: &[String]) -> Result<()> {
         opts
     };
     Dump {
+        guard,
         dir,
         db,
         rows,
