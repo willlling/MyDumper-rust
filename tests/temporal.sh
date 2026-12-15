@@ -92,7 +92,7 @@ temporal_test() {
             default) ddl="(d DATE DEFAULT '2023-00-01')" ;;
             expression) ddl="(d DATE DEFAULT (CURRENT_DATE))" ;;
             generated) ddl="(d DATE, g DATE AS (d))" ;;
-            invisible) ddl="(i INT, d TIMESTAMP INVISIBLE)" ;;
+            invisible) ddl="(i INT, d TIMESTAMP INVISIBLE DEFAULT '0000-00-00 00:00:00')" ;;
             spatial) ddl="(d POINT)" ;;
         esac
         temporal_sql "$source_port" "SET sql_mode='ALLOW_INVALID_DATES'; CREATE TABLE moments.bad $ddl"

@@ -440,6 +440,12 @@ pub fn restore(
     if !version.starts_with("8.") || uuid.is_empty() {
         return Err("requires MySQL 8".into());
     }
+    if sql(c.query_first::<u8, _>(
+        "SELECT 0 /*!80030 + @@SESSION.sql_generate_invisible_primary_key */",
+    ))? != Some(0)
+    {
+        return Err("disable automatic invisible keys on the target".into());
+    }
     if sql(c.query_first::<u8, _>("SELECT GET_LOCK('myloader-rs.restore',0)"))? != Some(1) {
         return Err("restore lock unavailable".into());
     }

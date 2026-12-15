@@ -70,7 +70,11 @@ InnoDB tables with the ASCII name rules below for databases, tables and
 columns. For [staged native foreign key restore](docs/foreign-keys.md),
 opt in on both export and restore with `--foreign-keys`. By default
 views, triggers, events, stored routines, foreign keys, other
-engines and generated or invisible columns are rejected. Server accounts,
+engines and unsupported column types are rejected. Native dumps support [explicit INVISIBLE columns and a
+subset of VIRTUAL and STORED columns](docs/derived.md). Use matching
+MySQL 8 versions and disable automatic invisible primary keys on the
+target. Generated expressions are limited to exact arithmetic over signed
+integer and DECIMAL inputs. Server accounts,
 grants, external tablespaces and other server configuration are outside
 the backup. DDL is copied from SHOW CREATE and must be trusted and
 portable to the target.

@@ -114,7 +114,7 @@ impl Dump<'_> {
 
     fn describe(&self, c: &mut Conn, t: &str) -> Result<Table> {
         let db = self.db;
-        let (_, ddl): (String, String) =
+        let (_, mut ddl): (String, String) =
             source(c.query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`")))?
                 .ok_or("missing table")?;
         type Metadata = (
@@ -135,12 +135,69 @@ impl Dump<'_> {
         if metadata.is_empty() {
             return Err("missing columns".into());
         }
+        // Render the actual keyword so an older target cannot silently
+        // ignore a versioned visibility comment. Check its count against
+        // metadata before rewriting (a string literal can contain it too).
+        let hidden = metadata
+            .iter()
+            .filter(|m| m.4.ends_with("INVISIBLE"))
+            .count();
+        let marker = myloader_rs::derived::MARKER;
+        if hidden != ddl.matches(marker).count() {
+            return Err("ambiguous invisible column metadata".into());
+        }
+        if hidden > 0 {
+            ddl = ddl.replace(marker, "INVISIBLE");
+        }
+        let layout = myloader_rs::derived::projection(&ddl)
+            .ok_or("unsupported type or generated expression")?;
+        if metadata.len() != layout.writable.len() + layout.computed.len() {
+            return Err("incomplete column metadata".into());
+        }
+        let writable = layout.list();
+        // A legacy permissive write may have clipped or rounded a
+        // materialized result. Compare in this same snapshot.
+        let computed = layout
+            .computed
+            .iter()
+            .map(|(name, expr)| format!("(`{name}` <=> ({expr}))"))
+            .collect::<Vec<_>>();
         let mut checks = charset::Checks::default();
         let mut columns = Vec::new();
         let mut temporal = false;
         let mut names = Vec::new();
         let mut integers = Vec::new();
         for (name, kind, ty, charset, extra, default) in metadata {
+            let hidden = extra.ends_with("INVISIBLE");
+            let extra = extra
+                .strip_suffix("INVISIBLE")
+                .unwrap_or(&extra)
+                .trim_end()
+                .to_owned();
+            if hidden && name.eq_ignore_ascii_case("my_row_id") && extra == "auto_increment" {
+                // A name alone does not identify a GIPK. Reject any key
+                // MySQL itself treats as one, even if declared by hand.
+                source(c.query_drop(
+                    "/*!80030 SET SESSION show_gipk_in_create_table_and_information_schema=OFF */",
+                ))?;
+                let visible: Option<u8> = source(c.exec_first(
+                    "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+                     WHERE BINARY table_schema=? AND BINARY table_name=? AND BINARY column_name=?)",
+                    (db, t, &name),
+                ))?;
+                source(c.query_drop(
+                    "/*!80030 SET SESSION show_gipk_in_create_table_and_information_schema=ON */",
+                ))?;
+                if visible != Some(1) {
+                    return Err("unsupported generated invisible primary key".into());
+                }
+            }
+            if matches!(extra.as_str(), "VIRTUAL GENERATED" | "STORED GENERATED") {
+                continue;
+            }
+            if hidden && extra.contains("DEFAULT_GENERATED") && Temporal::parse(&kind).is_none() {
+                return Err("unsupported invisible default expression".into());
+            }
             if let Some(ty) = Temporal::parse(&kind) {
                 if !identifier(&name) || !ty.metadata(default.as_deref(), &extra) {
                     return Err(
@@ -184,7 +241,14 @@ impl Dump<'_> {
                 _ => return Err(format!("unsupported type or charset in {t}").into()),
             });
         }
-        let check = checks.projection(c, db, t)?;
+        if names.is_empty() || names.join(",") != writable {
+            return Err("inconsistent writable columns".into());
+        }
+        let mut check = checks.projection(c, db, t)?;
+        if !computed.is_empty() {
+            check.push_str(if check.is_empty() { "," } else { " AND " });
+            check.push_str(&computed.join(" AND "));
+        }
         // Each schema and data file is sent through a separate mysql session.
         let ddl = if temporal {
             format!("{UTC}\nSET SESSION explicit_defaults_for_timestamp=1;\n{ddl}")
@@ -274,7 +338,7 @@ impl Dump<'_> {
             }
             let row = source(row)?;
             if !check.is_empty() && !matches!(&row[columns.len()], Value::Bytes(b) if b == b"1") {
-                return Err(format!("lossy text value in {t}").into());
+                return Err(format!("lossy text value or generated result in {t}").into());
             }
             if chunk.is_none() {
                 let mut out = self.create(&format!(".{t}.{:05}", first + count / self.rows))?;
@@ -311,6 +375,9 @@ impl Dump<'_> {
         source(c.query_drop(MODE))?;
         source(c.query_drop(UTC))?;
         source(c.query_drop("SET SESSION sql_quote_show_create=1"))?;
+        source(c.query_drop(
+            "/*!80030 SET SESSION show_gipk_in_create_table_and_information_schema=ON */",
+        ))?;
         source(c.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"))?;
         Ok(())
     }

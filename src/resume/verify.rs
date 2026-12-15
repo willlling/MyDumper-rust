@@ -91,11 +91,14 @@ pub(super) fn table(
     let salt: Vec<u8> =
         sql(c.query_first("SELECT RANDOM_BYTES(32)"))?.ok_or("missing verification salt")?;
     let seed = Sha256::new_with_prefix(salt);
-    // The native exporter excludes invisible and generated columns. Check the
+    // SELECT * would omit invisible inputs and include derived values. Check the
     // complete ordered column list against every INSERT, even for keyless rows.
     // Compare stored bytes, including non-UTF-8 text, against native hex.
     sql(c.query_drop("SET character_set_results=binary"))?;
-    let rows = sql(c.query_iter(format!("SELECT * FROM `{}`.`{table}`", backup.db)))?;
+    let rows = sql(c.query_iter(format!(
+        "SELECT {} FROM `{}`.`{table}`",
+        layout.writable, backup.db
+    )))?;
     let columns = rows
         .columns()
         .as_ref()

@@ -98,6 +98,7 @@ impl Field<'_> {
             .next()
             .unwrap()
             .trim_end_matches(',');
+        let tail = tail.strip_suffix(" INVISIBLE").unwrap_or(tail);
         let tail = tail
             .strip_prefix("NOT NULL")
             .or_else(|| tail.strip_prefix("NULL"))
@@ -134,10 +135,12 @@ pub(super) struct Layout<'a> {
     pub temporal: bool,
     pub json: Vec<&'a str>,
     pub typed: bool,
+    pub writable: String,
 }
 
 impl<'a> Layout<'a> {
     pub fn parse(table: &str, ddl: &'a str) -> Option<Self> {
+        let layout = myloader_rs::derived::projection(ddl)?;
         let mut fields = Vec::new();
         let mut names = Vec::new();
         let mut json = Vec::new();
@@ -145,6 +148,9 @@ impl<'a> Layout<'a> {
             let (name, spec) = column.split_once("` ")?;
             if !identifier(name) {
                 return None;
+            }
+            if layout.computed.contains_key(name) {
+                continue;
             }
             names.push(format!("`{name}`"));
             let (ty, tail) = spec.split_once(' ').unwrap_or((spec, ""));
@@ -182,7 +188,8 @@ impl<'a> Layout<'a> {
             fields,
             temporal,
             json,
-            typed,
+            typed: typed || layout.special,
+            writable: layout.list(),
         })
     }
 
