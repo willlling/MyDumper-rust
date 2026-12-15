@@ -3,7 +3,8 @@ use super::{source, Conn, Queryable, Result};
 pub(super) const HELP: &str = "Single reader: append [--no-locks | --backup-lock] after optional compression instead of parallel options.
   --no-locks     Use one consistent snapshot without a global read or instance lock.
   --backup-lock  Hold LOCK INSTANCE FOR BACKUP during that snapshot (requires BACKUP_ADMIN).
-Both allow concurrent DML. Pause DDL and grant changes. See docs/snapshot.md for required grants.";
+Both allow concurrent DML. Pause DDL and grant changes. See docs/snapshot.md for required grants.
+For serial row triggers append --triggers immediately after --rows-per-file N.";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Snapshot {

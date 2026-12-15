@@ -1,6 +1,5 @@
 pub mod compression;
 pub mod connection;
-pub mod triggers;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,6 +9,9 @@ use std::{
 };
 
 pub mod native;
+
+/// Separate inventory and catalog for staged trigger restores.
+pub mod triggers;
 
 pub const MAX_FILES: usize = 100_000;
 const MANIFEST: &str = "mydumper-rs.manifest";
