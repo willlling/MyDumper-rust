@@ -109,3 +109,5 @@ reject() {
 reject B wrong-base
 printf x >> "$work/D/shop.records.00000.native.sql"
 reject A corrupt-delta
+
+source tests/remap.sh

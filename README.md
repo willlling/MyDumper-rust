@@ -3,8 +3,9 @@
 `myloader-rs` is an independent Rust loader for a small subset of
 MyDumper directory backups. The filename conventions and phase ordering come
 from the [MyDumper project's Restore Stages documentation](https://mydumper.github.io/mydumper/docs/html/restore_stages.html).
-This is an unofficial implementation. It does not rewrite DDL or emulate all
-MyLoader stages.
+This unofficial implementation covers a subset of MyLoader stages.
+For a trusted sealed native backup, [restore under a new database name](docs/remap.md)
+with `-B` on an instance that already contains other databases.
 
 See [Connection options](docs/connections.md) for verified TCP with optional
 client certificates, Unix sockets and private configuration files. The
