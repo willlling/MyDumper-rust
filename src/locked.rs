@@ -37,13 +37,62 @@ pub(super) fn run(dir: &str, args: &[String]) -> Result<(), String> {
     if target.query(VISIBLE)?.trim() != "1" {
         return Err("locked restore requires full visibility".into());
     }
+    check_writes(&target, &plan)?;
+    target.check_empty()?;
     restore(&target, dir, &plan).map_err(|e| {
         format!("{e}. Discard the partial target. Nontransactional writes cannot roll back.")
     })
 }
 
+// The locked inventory contains exactly one database and at least one table.
+// Take its validated ASCII identifier from the plan, never from SQL text.
+fn check_writes(target: &Target, plan: &plan::Plan) -> Result<(), String> {
+    let db = plan
+        .schemas()
+        .find_map(|(_, db)| db)
+        .ok_or("missing locked database")?;
+    let data = !plan.tables().is_empty();
+    // Direct grants only, as in VISIBLE. Do not combine privileges from
+    // overlapping database patterns: MySQL may use just one matching row.
+    let query = format!(
+        "WITH account_grants AS (
+            SELECT CONCAT(CHAR(39), REPLACE(CURRENT_USER(),'@',
+                   CONCAT(CHAR(39),'@',CHAR(39))), CHAR(39)) AS principal
+         ), matching AS (
+            SELECT table_schema, privilege_type
+            FROM information_schema.schema_privileges, account_grants
+            WHERE BINARY grantee = principal
+              AND BINARY '{db}' LIKE BINARY table_schema ESCAPE 0x5C
+         ), direct_writes AS (
+            SELECT privilege_type FROM information_schema.user_privileges, account_grants
+            WHERE BINARY grantee = principal
+            UNION ALL
+            SELECT privilege_type FROM matching
+            WHERE (SELECT COUNT(DISTINCT BINARY table_schema) FROM matching) = 1
+              AND BINARY table_schema IN ('{db}', REPLACE('{db}','_',CONCAT(CHAR(92),'_')))
+         )
+         SELECT COUNT(DISTINCT privilege_type) FROM direct_writes
+         WHERE privilege_type IN ({})",
+        if data {
+            "'CREATE','INSERT'"
+        } else {
+            "'CREATE'"
+        }
+    );
+    let expected = if data { "2" } else { "1" };
+    let result = target
+        .query(&query)
+        .map_err(|_| "cannot verify locked restore privileges")?;
+    if result.trim() != expected {
+        return Err(
+            "locked restore requires direct CREATE and, for data, INSERT on the target database"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn restore(target: &Target, dir: &Path, plan: &plan::Plan) -> Result<(), String> {
-    target.check_empty()?;
     for (name, db) in plan.schemas() {
         target.send(dir, name, db, None, None)?;
     }

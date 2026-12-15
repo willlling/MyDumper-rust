@@ -42,8 +42,18 @@ offline throughout restore.
   Exclude views, triggers, routines, events and foreign keys including
   incoming references. Do not combine this mode with parallel readers,
   a transaction snapshot, position capture, guard options or foreign keys.
-* Use a fully visible target with CREATE and INSERT rights and the same
-  engine support, defaults and SQL settings. Disable automatic invisible
+* Freeze target grants and keep the same direct account throughout restore.
+  Before creating the database, the loader checks CREATE and, if there are
+  data chunks, INSERT. Each can be granted globally or on the exact target
+  database. For example, grant CREATE and INSERT on `shop.*` in addition
+  to the global visibility grants above. For names containing underscores,
+  escape them in the grant (for example, `pay\_roll`) to avoid granting
+  access to similarly named databases. The loader accepts the matching
+  literal or underscore-escaped spelling, but refuses to infer database
+  privileges from roles, table grants, broader patterns or overlapping
+  matching database grants. A failed privilege check leaves the target
+  untouched. Later failures can still leave partial writes.
+* Use the same engine support, defaults and SQL settings. Disable automatic invisible
   primary key generation. Allow enough MEMORY capacity including indexes
   and row overhead under `max_heap_table_size`. No automatic engine
   substitution is allowed. Check the restored schema and data before use.
@@ -82,7 +92,10 @@ changes cannot be rolled back.
 After `cargo build --locked`, run `python3 -u tests/locked.py` with
 matching mysqld and mysql on PATH and a case-sensitive TMPDIR. Linux CI
 uses `--docker 8.0` and `--docker 8.4` with a private socket, no network
-and synthetic data. Tests inspect the server statement log, stage writers
+and synthetic data. Separate source and target instances exercise minimal
+grants and verify zero user databases and tables after each rejected
+permission check through an independent administrator connection.
+Tests inspect the server statement log, stage writers
 and an uncommitted transaction, inject output failure, process death and
 timeouts, check schema and every row across all codecs, then force a
 partial restore by exhausting MEMORY capacity.

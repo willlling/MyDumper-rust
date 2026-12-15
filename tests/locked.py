@@ -47,6 +47,82 @@ def server(work, version):
             proc.wait(timeout=30)
 
 
+def privileges(work, source, destination, admin):
+    """Check a different empty target through an independent root connection."""
+    def sql(statement):
+        return sp.check_output(admin, input=statement.encode(), timeout=8)
+
+    def dump(name):
+        sp.run([BIN / "mydumper-rs", work / name, "--database", "pay_roll",
+                "--socket", work / "s", "--rows-per-file", "10", LOCK, "20"],
+               env=dict(os.environ, MYDUMPER_USER="root", MYDUMPER_PASSWORD=""),
+               check=True, timeout=30)
+
+    def restore(user, name="rows"):
+        conf = destination / "client"
+        conf.write_text(f"[client]\nuser={user}\npassword={password}\nsocket={destination}/s\n")
+        conf.chmod(0o600)
+        return sp.run([BIN / "myloader-rs", work / name, "--execute", "--defaults-file",
+                       conf, RESTORE], capture_output=True, timeout=30)
+
+    def rejected(user, reason=b"direct CREATE"):
+        result = restore(user)
+        assert result.returncode == 1 and reason in result.stderr, (user, result.stderr)
+        assert sql("""SELECT COUNT(*) FROM information_schema.schemata
+                     WHERE schema_name NOT IN ('mysql','sys','information_schema','performance_schema');
+                     SELECT COUNT(*) FROM information_schema.tables
+                     WHERE table_schema NOT IN ('mysql','sys','information_schema','performance_schema')""") == b"0\n0\n"
+
+    sp.run([*source, "-e", """CREATE DATABASE pay_roll; USE pay_roll;
+            CREATE TABLE i(n INT) ENGINE=InnoDB;
+            CREATE TABLE m(n INT) ENGINE=MyISAM;
+            CREATE TABLE z(n INT) ENGINE=MEMORY"""], check=True)
+    dump("empty")
+    sp.run([*source, "-e", """USE pay_roll; INSERT INTO i VALUES(1);
+            INSERT INTO m VALUES(2),(2); INSERT INTO z VALUES(3)"""], check=True)
+    dump("rows")
+    sp.run([*source, "-e", "DROP DATABASE pay_roll"], check=True)
+
+    password = secrets.token_hex(24)
+    for user in ["no_insert", "no_create", "other_db", "role_only", "minimal", "mixed",
+                 "wrong_case", "wildcard", "overlap", "empty_only"]:
+        sql(f"""CREATE USER {user}@localhost IDENTIFIED BY '{password}';
+                GRANT SELECT, REFERENCES ON *.* TO {user}@localhost""")
+    sql(r"""GRANT CREATE ON *.* TO no_insert@localhost;
+            GRANT INSERT ON *.* TO no_create@localhost;
+            GRANT CREATE ON *.* TO other_db@localhost;
+            GRANT INSERT ON payXroll.* TO other_db@localhost;
+            GRANT CREATE, INSERT ON PAY_ROLL.* TO wrong_case@localhost;
+            CREATE ROLE writer_role;
+            GRANT CREATE, INSERT ON *.* TO writer_role;
+            GRANT writer_role TO role_only@localhost;
+            SET DEFAULT ROLE writer_role TO role_only@localhost;
+            GRANT CREATE, INSERT ON `pay%`.* TO wildcard@localhost;
+            GRANT CREATE ON `pay_roll`.* TO overlap@localhost;
+            GRANT INSERT ON `pay\_roll`.* TO overlap@localhost;
+            GRANT CREATE, INSERT ON `pay\_roll`.* TO minimal@localhost;
+            GRANT CREATE ON *.* TO mixed@localhost;
+            GRANT INSERT ON pay_roll.* TO mixed@localhost;
+            GRANT CREATE ON `pay\_roll`.* TO empty_only@localhost""")
+    for user in ["no_insert", "no_create", "other_db", "wrong_case", "role_only",
+                 "wildcard", "overlap", "empty_only"]:
+        rejected(user)
+    sql("REVOKE REFERENCES ON *.* FROM minimal@localhost")
+    rejected("minimal", b"full visibility")
+    sql("GRANT REFERENCES ON *.* TO minimal@localhost; SET GLOBAL partial_revokes=ON")
+    rejected("minimal", b"full visibility")
+    sql("SET GLOBAL partial_revokes=OFF")
+
+    for user in ["minimal", "mixed", "empty_only"]:
+        empty = user == "empty_only"
+        result = restore(user, "empty" if empty else "rows")
+        assert result.returncode == 0, (user, result.stderr)
+        assert sql("""USE pay_roll; SELECT n FROM i; SELECT n FROM m; SELECT n FROM z""") == (
+            b"" if empty else b"1\n2\n2\n3\n")
+        sql("DROP DATABASE pay_roll")
+    print("direct grants verified before DDL, independent target stayed empty on rejection")
+
+
 def exercise(work, client):
     def sql(statement):
         return sp.check_output(client, input=statement.encode(), timeout=8)
@@ -252,5 +328,10 @@ if __name__ == "__main__":
         root = Path(tmp).resolve()
         os.environ.update(HOME=tmp, MYSQL_TEST_LOGIN_FILE=str(root / "absent"))
         os.environ.pop("MYSQL_PWD", None)
-        with server(root, parser.parse_args().docker) as mysql:
+        version = parser.parse_args().docker
+        with server(root, version) as mysql:
+            with tempfile.TemporaryDirectory() as target:
+                destination = Path(target).resolve()
+                with server(destination, version) as admin:
+                    privileges(root, mysql, destination, admin)
             exercise(root, mysql)
