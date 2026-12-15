@@ -74,6 +74,7 @@ the backup. DDL is copied from SHOW CREATE and must be trusted and
 portable to the target.
 
 Supported values are NULL, integer types including unsigned, DECIMAL,
+[latin1, utf8mb3, gbk](docs/charset.md) and
 utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families,
 DATE, DATETIME, TIMESTAMP, TIME and [JSON, BIT and YEAR](docs/native-types.md).
 Text and binary values use hex literals. Other types (including floating

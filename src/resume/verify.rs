@@ -93,6 +93,8 @@ pub(super) fn table(
     let seed = Sha256::new_with_prefix(salt);
     // The native exporter excludes invisible and generated columns. Check the
     // complete ordered column list against every INSERT, even for keyless rows.
+    // Compare stored bytes, including non-UTF-8 text, against native hex.
+    sql(c.query_drop("SET character_set_results=binary"))?;
     let rows = sql(c.query_iter(format!("SELECT * FROM `{}`.`{table}`", backup.db)))?;
     let columns = rows
         .columns()
@@ -115,6 +117,7 @@ pub(super) fn table(
         actual.add(row)?;
     }
 
+    sql(c.query_drop("SET character_set_results=utf8mb4"))?;
     let mut expected = Bag::default();
     for &(index, n) in chunks {
         let name = backup.chunks[index];
