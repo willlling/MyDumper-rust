@@ -67,7 +67,9 @@ for metadata visibility. Use an isolated test account with no partial
 revokes or object filtering. These are broad privileges. Use matching
 server versions, case-sensitive schema names and ordinary standalone
 InnoDB tables with the ASCII name rules below for databases, tables and
-columns. Views, triggers, events, stored routines, foreign keys, other
+columns. For [staged native foreign key restore](docs/foreign-keys.md),
+opt in on both export and restore with `--foreign-keys`. By default
+views, triggers, events, stored routines, foreign keys, other
 engines and generated or invisible columns are rejected. Server accounts,
 grants, external tablespaces and other server configuration are outside
 the backup. DDL is copied from SHOW CREATE and must be trusted and

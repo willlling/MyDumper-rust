@@ -83,6 +83,7 @@ struct Dump<'a> {
     db: &'a str,
     rows: usize,
     compression: Compression,
+    foreign: bool,
     written: AtomicUsize,
     cancelled: AtomicBool,
     snapshot: Snapshot,
@@ -96,8 +97,9 @@ impl Dump<'_> {
         let mut out = self
             .compression
             .writer(File::create_new(self.dir.join(format!(
-                "{}{stem}.native.sql{}",
+                "{}{stem}{}.native.sql{}",
                 self.db,
+                if self.foreign { ".fk" } else { "" },
                 self.compression.suffix()
             )))?)?;
         writeln!(out, "{MODE}")?;
@@ -321,11 +323,27 @@ impl Dump<'_> {
         if actual != db {
             return Err("database case mismatch".into());
         }
+        if self.foreign && source(c.query_first::<u8, _>(myloader_rs::foreign::VISIBLE))? != Some(1)
+        {
+            return Err("foreign keys require visible global SELECT and REFERENCES, case-sensitive names and no partial revokes".into());
+        }
+        if self.foreign {
+            let outside: Option<u8> = source(c.exec_first(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.key_column_usage
+                 WHERE referenced_table_schema IS NOT NULL
+                 AND ((BINARY table_schema=?) <> (BINARY referenced_table_schema=?)))",
+                (db, db),
+            ))?;
+            if outside != Some(0) {
+                return Err("cross-database foreign key".into());
+            }
+        }
         let unsupported:Option<u8>=source(c.exec_first("SELECT
             EXISTS(SELECT 1 FROM information_schema.triggers WHERE BINARY trigger_schema=?) OR
             EXISTS(SELECT 1 FROM information_schema.routines WHERE BINARY routine_schema=?) OR
             EXISTS(SELECT 1 FROM information_schema.events WHERE BINARY event_schema=?) OR
-            EXISTS(SELECT 1 FROM information_schema.referential_constraints WHERE BINARY constraint_schema=?)",(db,db,db,db)))?;
+            (?=0 AND (EXISTS(SELECT 1 FROM information_schema.referential_constraints WHERE BINARY constraint_schema=?)
+            OR EXISTS(SELECT 1 FROM information_schema.key_column_usage WHERE BINARY table_schema=? AND referenced_table_name IS NOT NULL)))",(db,db,db,self.foreign as u8,db,db)))?;
         if unsupported != Some(0) {
             return Err("unsupported trigger, routine, event or foreign key".into());
         }
@@ -387,6 +405,12 @@ impl Dump<'_> {
                 self.table(reader, &tables[i])
             })?
         };
+        // Compare inside the source snapshot, before committing or publishing.
+        if self.foreign {
+            let keys = Plan::pending_foreign(self.dir)?;
+            let rows: Vec<Option<String>> = source(readers[0].query(keys.query()))?;
+            keys.verify(rows.iter().map(|row| row.as_deref().unwrap_or_default()))?;
+        }
         for reader in &mut readers {
             source(reader.query_drop("COMMIT"))?;
         }
@@ -414,6 +438,7 @@ const LOCK_BUDGET: Duration = Duration::from_secs(5);
 fn parallelism(extra: &[String]) -> Result<(usize, bool)> {
     match extra {
         [] => Ok((1, false)),
+        [flag] if flag == "--foreign-keys" => Ok((1, false)),
         [flag, n, consent, rest @ ..]
             if flag == "--threads"
                 && consent == "--allow-global-read-lock"
@@ -424,6 +449,9 @@ fn parallelism(extra: &[String]) -> Result<(usize, bool)> {
                 .filter(|n| (2..=16).contains(n))
                 .map(|n| (n, !rest.is_empty()))
                 .ok_or(HELP.into())
+        }
+        _ if extra.iter().any(|arg| arg == "--foreign-keys") => {
+            Err("--foreign-keys requires serial export and follows optional compression".into())
         }
         _ => Err(HELP.into()),
     }
@@ -634,6 +662,7 @@ fn run(args: &[String]) -> Result<()> {
         db,
         rows,
         compression,
+        foreign: extra == ["--foreign-keys"],
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
         snapshot,

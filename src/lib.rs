@@ -14,6 +14,8 @@ pub const MAX_FILES: usize = 100_000;
 const MANIFEST: &str = "mydumper-rs.manifest";
 const NATIVE: &str = ".native.sql";
 
+pub mod foreign;
+
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Step {
     Database(String),
@@ -119,7 +121,35 @@ impl Plan {
     }
 
     pub fn scan(dir: &Path) -> Result<Self, String> {
+        Self::scan_mode(dir, false)
+    }
+
+    pub fn scan_foreign(dir: &Path) -> Result<(Self, foreign::ForeignKeys), String> {
+        let plan = Self::scan_mode(dir, true)?;
+        let keys = foreign::ForeignKeys::read(dir, &plan)?;
+        Ok((plan, keys))
+    }
+
+    pub fn pending_foreign(dir: &Path) -> Result<foreign::ForeignKeys, String> {
+        let plan = Self::inventory(dir, true)?;
+        plan.require_mode(true)?;
+        foreign::ForeignKeys::read(dir, &plan)
+    }
+
+    fn require_mode(&self, foreign: bool) -> Result<(), String> {
+        if self
+            .files
+            .values()
+            .any(|n| sql_name(n).ends_with(".fk.native.sql") != foreign)
+        {
+            return Err("foreign key files require matching --foreign-keys mode".into());
+        }
+        Ok(())
+    }
+
+    fn scan_mode(dir: &Path, foreign: bool) -> Result<Self, String> {
         let mut plan = Self::inventory(dir, false)?;
+        plan.require_mode(foreign)?;
         if plan.native {
             let expected = plan.manifest(dir, None).map_err(|e| e.to_string())?;
             let mut actual = Vec::new();
@@ -188,6 +218,7 @@ impl Plan {
         let mut files = BTreeMap::new();
         let mut native = false;
         let mut metadata = false;
+        let mut foreign = None;
         let mut names = BTreeSet::new();
         for result in fs::read_dir(dir).map_err(|e| format!("cannot scan {dir:?}: {e}"))? {
             let entry = result.map_err(|e| e.to_string())?;
@@ -213,8 +244,16 @@ impl Plan {
             if files.len() >= MAX_FILES {
                 return Err(format!("more than {MAX_FILES} SQL files"));
             }
-            let step =
-                parse(&name).ok_or_else(|| format!("unsupported or invalid file: {name:?}"))?;
+            let stem = sql_name(&name).strip_suffix(".fk.native.sql");
+            if foreign
+                .replace(stem.is_some())
+                .is_some_and(|mode| mode != stem.is_some())
+            {
+                return Err("mixed foreign key and ordinary files".into());
+            }
+            let step = stem
+                .map_or_else(|| parse(&name), |s| parse(&format!("{s}.native.sql")))
+                .ok_or_else(|| format!("unsupported or invalid file: {name:?}"))?;
             match &step {
                 Step::Database(db) if !database(db) => {
                     return Err(format!("reserved database: {db}"))
@@ -236,6 +275,9 @@ impl Plan {
         }
         if files.is_empty() {
             return Err("no SQL files".into());
+        }
+        if metadata && foreign == Some(true) {
+            return Err("foreign key files cannot include metadata".into());
         }
         if metadata && !native {
             check_metadata(&dir.join("metadata")).map_err(|e| format!("metadata: {e}"))?;

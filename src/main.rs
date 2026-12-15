@@ -1,7 +1,11 @@
 use myloader_rs as plan;
 mod resume;
 
-use plan::{compression::input, Plan};
+use plan::{
+    compression::input,
+    foreign::{ForeignKeys, VISIBLE},
+    Plan,
+};
 use std::{
     env,
     io::{self, Read},
@@ -69,7 +73,27 @@ impl Target {
         Ok(())
     }
 
-    fn restore(&self, dir: &Path, plan: &Plan, threads: usize) -> Result<(), String> {
+    fn query(&self, sql: &str) -> Result<String, String> {
+        let output = self
+            .client()
+            .arg("--execute")
+            .arg(sql)
+            .stdout(Stdio::piped())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("foreign key operation failed".into());
+        }
+        String::from_utf8(output.stdout).map_err(|_| "invalid catalog output".into())
+    }
+
+    fn restore(
+        &self,
+        dir: &Path,
+        plan: &Plan,
+        threads: usize,
+        foreign: Option<&ForeignKeys>,
+    ) -> Result<(), String> {
         if self.batch && !plan.is_native() {
             return Err("--batch-native requires a native dump".into());
         }
@@ -79,16 +103,35 @@ impl Target {
             Default::default()
         };
         self.check_empty()?;
+        if foreign.is_some() && self.query(VISIBLE)?.trim() != "1" {
+            return Err("insufficient foreign key catalog visibility or unsupported target".into());
+        }
         for (name, db) in plan.schemas() {
-            self.send(dir, name, db, None)?;
+            self.send(
+                dir,
+                name,
+                db,
+                None,
+                foreign
+                    .and_then(|k| k.schemas.get(name))
+                    .map(String::as_str),
+            )?;
         }
         load_tables(plan.tables(), threads, |db, name| {
             let batch = self
                 .batch
                 .then(|| batch::Batch::check(self, db, name, dir, &schemas))
                 .transpose()?;
-            self.send(dir, name, Some(db), batch)
-        })
+            self.send(dir, name, Some(db), batch, None)
+        })?;
+        if let Some(keys) = foreign {
+            for sql in keys.alters() {
+                self.query(&sql).map_err(|_| "foreign key ALTER failed")?;
+            }
+            keys.verify(self.query(&keys.query())?.lines())?;
+            println!("foreign keys verified");
+        }
+        Ok(())
     }
 
     fn send(
@@ -97,8 +140,12 @@ impl Target {
         name: &str,
         db: Option<&str>,
         batch: Option<batch::Batch>,
+        schema: Option<&str>,
     ) -> Result<(), String> {
-        let mut file = input(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        let mut file: Box<dyn Read + '_> = match schema {
+            Some(sql) => Box::new(sql.as_bytes()),
+            None => input(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?,
+        };
         let mut cmd = self.client();
         if let Some(db) = db {
             cmd.arg(format!("--database={db}"));
@@ -163,7 +210,16 @@ fn help() -> String {
     format!("{HELP}\n\nNative InnoDB restore on an exclusive target with --defaults-file or MYLOADER_USER and MYLOADER_PASSWORD:\n\
     myloader-rs DIRECTORY --execute CONNECTION (--resumable | --resume) RECEIPT\n\
     Start on an empty instance with --resumable. Keep the receipt outside the dump.\n\
-    --resume verifies committed rows before appending or reporting completion.")
+    --resume verifies committed rows before appending or reporting completion.\n\
+    For staged native restore or dry-run append --foreign-keys before optional --threads.")
+}
+
+fn strip_mode(opts: &[String], foreign: bool) -> Result<&[String], String> {
+    match opts {
+        [rest @ .., flag] if flag == "--foreign-keys" => Ok(rest),
+        _ if foreign => Err("expected --foreign-keys before optional --threads".into()),
+        _ => Ok(opts),
+    }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -180,6 +236,14 @@ fn run(args: &[String]) -> Result<(), String> {
     let Some((dir, opts)) = args.split_first() else {
         return Err(help());
     };
+    let foreign = opts.iter().any(|arg| arg == "--foreign-keys");
+    if foreign
+        && opts
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--batch-native" | "--resume" | "--resumable"))
+    {
+        return Err("--foreign-keys cannot use batch or resume".into());
+    }
     if dir.starts_with('-') {
         return Err(help());
     }
@@ -202,13 +266,13 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let (opts, threads) = match opts {
         [rest @ .., flag, n] if flag == "--threads" => (
-            rest,
+            strip_mode(rest, foreign)?,
             n.parse::<usize>()
                 .ok()
                 .filter(|v| (1..=32).contains(v))
                 .ok_or("--threads must be 1..32")?,
         ),
-        _ => (opts, 1),
+        _ => (strip_mode(opts, foreign)?, 1),
     };
     let target = match connection {
         None if opts.is_empty() || matches!(opts,[s] if s=="--dry-run") => None,
@@ -228,13 +292,27 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     };
     let dir = Path::new(dir);
-    let plan = Plan::scan(dir)?;
+    let (plan, keys) = if foreign {
+        let (p, k) = Plan::scan_foreign(dir)?;
+        println!("{} deferred foreign keys", k.alters().count());
+        (p, Some(k))
+    } else {
+        (Plan::scan(dir)?, None)
+    };
     if target.is_none() {
         println!("dry run (offline)");
     }
     plan.describe();
     if let Some(target) = target {
-        target.restore(dir, &plan, threads)?;
+        target
+            .restore(dir, &plan, threads, keys.as_ref())
+            .map_err(|e| {
+                if foreign {
+                    format!("{e}. Discard any partial target before retrying")
+                } else {
+                    e
+                }
+            })?;
     }
     Ok(())
 }
