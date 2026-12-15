@@ -88,21 +88,25 @@ pub(super) fn table(
     for name in &layout.json {
         myloader_rs::native::check_json(c, backup.db, table, name)?;
     }
+    let source = format!("`{}`.`{table}`", backup.db);
     let salt: Vec<u8> =
         sql(c.query_first("SELECT RANDOM_BYTES(32)"))?.ok_or("missing verification salt")?;
+    let from = source;
+    let source = format!("{from} LIMIT 0");
     let seed = Sha256::new_with_prefix(salt);
-    // The native exporter excludes invisible and generated columns. Check the
+    // SELECT * would omit invisible inputs and include derived values. Check the
     // complete ordered column list against every INSERT, even for keyless rows.
     // Compare stored bytes, including non-UTF-8 text, against native hex.
     sql(c.query_drop("SET character_set_results=binary"))?;
-    let from = format!("`{}`.`{table}`", backup.db);
-    let columns = sql(c.query_iter(format!("SELECT * FROM {from} LIMIT 0")))?
+    let rows = sql(c.query_iter(format!("SELECT {} FROM {source}", layout.writable)))?;
+    let columns = rows
         .columns()
         .as_ref()
         .iter()
         .map(|col| col.name_str().into_owned())
         .collect::<Vec<_>>()
         .join("`,`");
+    drop(rows);
     if layout.prefix != format!("INSERT INTO `{table}` (`{columns}`) VALUES (") {
         return Err("invalid committed INSERT or column order".into());
     }

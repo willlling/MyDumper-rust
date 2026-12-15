@@ -296,7 +296,7 @@ impl Dump<'_> {
                 && !matches!(&row[columns.len()], Value::Int(1) | Value::UInt(1))
                 && !matches!(&row[columns.len()], Value::Bytes(b) if b == b"1")
             {
-                return Err(format!("lossy text value in {t}").into());
+                return Err(format!("lossy text value or generated result in {t}").into());
             }
             if chunk.is_none() {
                 let mut out = self.create(&format!(".{t}.{:05}", first + count / self.rows))?;

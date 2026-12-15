@@ -135,6 +135,7 @@ pub(super) struct Layout<'a> {
     pub temporal: bool,
     pub json: Vec<&'a str>,
     pub typed: bool,
+    pub writable: String,
 }
 
 impl<'a> Layout<'a> {
@@ -188,6 +189,7 @@ impl<'a> Layout<'a> {
             temporal,
             json,
             typed,
+            writable: names.join(","),
         })
     }
 

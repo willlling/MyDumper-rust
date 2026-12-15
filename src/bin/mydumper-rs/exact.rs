@@ -33,10 +33,12 @@ pub(super) fn default_value(
         }
         _ => (spec, None),
     };
-    let options = tail.split(" COMMENT ").next().unwrap();
-    let Some((before, value)) = options.split_once(" DEFAULT '") else {
+    let Some((before, value)) = tail.split_once(" DEFAULT '") else {
         return Ok(());
     };
+    if before.contains(" COMMENT ") {
+        return Ok(());
+    }
     let expr = ty.expression(&format!("DEFAULT(`{name}`)"));
     let x: Value = source(c.exec_first(
         format!("SELECT {expr} FROM (SELECT 1) AS seed LEFT JOIN `{db}`.`{table}` ON FALSE"),
@@ -54,12 +56,43 @@ pub(super) fn default_value(
             return Ok(());
         }
     }
-    let literal = value
-        .trim_end_matches(',')
-        .strip_suffix('\'')
-        .ok_or("invalid native default")?;
     let start =
         ddl.len() - definition.len() + (spec.len() - tail.len()) + before.len() + " DEFAULT ".len();
-    ddl.replace_range(start..start + literal.len() + 2, &token);
+    let len = literal_len(value).ok_or("invalid native default")?;
+    ddl.replace_range(start..start + len, &token);
     Ok(())
+}
+
+// Input starts just after the opening quote. Leave any versioned INVISIBLE
+// directive, comment or trailing comma outside the replacement range.
+fn literal_len(value: &str) -> Option<usize> {
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next()?;
+            }
+            '\'' if chars.as_str().starts_with('\'') => {
+                chars.next()?;
+            }
+            '\'' => return Some(1 + value.len() - chars.as_str().len()),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn replace_only_the_quoted_default() {
+    for literal in ["'1'", "''", "'茶''s'", r"'a\\b'", "'a COMMENT b'"] {
+        let mut def = format!("float DEFAULT {literal} /*!80023 INVISIBLE */ COMMENT 'a',");
+        let start = "float DEFAULT ".len();
+        let len = literal_len(&def[start + 1..]).unwrap();
+        def.replace_range(start..start + len, "1.0000001192092896e0");
+        assert_eq!(
+            def,
+            "float DEFAULT 1.0000001192092896e0 /*!80023 INVISIBLE */ COMMENT 'a',"
+        );
+    }
+    assert_eq!(literal_len("unterminated"), None);
 }
