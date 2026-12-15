@@ -1,5 +1,5 @@
 use myloader_rs::compression::{Compression, Stream};
-use myloader_rs::native::{check_json, Native};
+use myloader_rs::native::{check_json, Native, Projection};
 use myloader_rs::{database, identifier, Plan, MAX_FILES};
 use mysql::{prelude::Queryable, Conn, OptsBuilder, Value};
 use std::{
@@ -30,6 +30,8 @@ use temporal::{Temporal, UTC};
 
 #[path = "mydumper-rs/charset.rs"]
 mod charset;
+#[path = "mydumper-rs/exact.rs"]
+mod exact;
 
 // Never forward driver diagnostics (which can include SQL or account details).
 fn source<T>(result: mysql::Result<T>) -> Result<T> {
@@ -47,6 +49,7 @@ enum Column {
 
 struct Table {
     list: String,
+    projection: Projection,
     check: String,
     columns: Vec<Column>,
     temporal: bool,
@@ -114,7 +117,7 @@ impl Dump<'_> {
 
     fn describe(&self, c: &mut Conn, t: &str) -> Result<Table> {
         let db = self.db;
-        let (_, ddl): (String, String) =
+        let (_, mut ddl): (String, String) =
             source(c.query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`")))?
                 .ok_or("missing table")?;
         type Metadata = (
@@ -137,6 +140,7 @@ impl Dump<'_> {
         }
         let mut checks = charset::Checks::default();
         let mut columns = Vec::new();
+        let mut projection = Projection::default();
         let mut temporal = false;
         let mut names = Vec::new();
         let mut integers = Vec::new();
@@ -149,18 +153,29 @@ impl Dump<'_> {
                 }
                 temporal = true;
                 names.push(format!("`{name}`"));
+                projection.push(&name, None);
                 columns.push(Column::Temporal(ty));
                 continue;
             }
-            if matches!(kind.as_str(), "bit" | "year" | "json") {
+            if Native::recognized(&kind) {
                 let field = Native::parse(&ty).ok_or("unsupported native column type")?;
                 if !identifier(&name) || !matches!(extra.as_str(), "" | "DEFAULT_GENERATED") {
                     return Err(format!("unsupported column in {t}").into());
+                }
+                if field.exact() {
+                    if !extra.is_empty() {
+                        return Err("unsupported exact column expression".into());
+                    }
+                    if matches!(field, Native::Enum(_) | Native::Set(_)) {
+                        checks.add(&name, charset.as_deref().ok_or("missing member charset")?)?;
+                    }
+                    exact::default_value(c, db, t, &name, field, &mut ddl)?;
                 }
                 if field == Native::Json {
                     check_json(c, db, t, &name)?;
                 }
                 names.push(format!("`{name}`"));
+                projection.push(&name, Some(field));
                 columns.push(Column::Native(field));
                 continue;
             }
@@ -168,6 +183,7 @@ impl Dump<'_> {
                 return Err(format!("unsupported column in {t}").into());
             }
             names.push(format!("`{name}`"));
+            projection.push(&name, None);
             columns.push(match kind.as_str() {
                 "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
                     integers.push(name);
@@ -195,6 +211,7 @@ impl Dump<'_> {
         Ok(Table {
             check,
             list: names.join(","),
+            projection,
             columns,
             temporal,
             integers,
@@ -266,14 +283,19 @@ impl Dump<'_> {
         if !check.is_empty() {
             source(c.query_drop("SET character_set_results=binary"))?;
         }
-        // Text protocol returns exact decimal/integer bytes, including unsigned BIGINT.
-        for row in source(c.query_iter(format!("SELECT {list}{check} FROM `{db}`.`{t}`{suffix}")))?
-        {
+        for row in source(
+            table
+                .projection
+                .rows(c, check, &format!("`{db}`.`{t}`{suffix}")),
+        )? {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err("parallel export cancelled".into());
             }
             let row = source(row)?;
-            if !check.is_empty() && !matches!(&row[columns.len()], Value::Bytes(b) if b == b"1") {
+            if !check.is_empty()
+                && !matches!(&row[columns.len()], Value::Int(1) | Value::UInt(1))
+                && !matches!(&row[columns.len()], Value::Bytes(b) if b == b"1")
+            {
                 return Err(format!("lossy text value in {t}").into());
             }
             if chunk.is_none() {
@@ -559,11 +581,19 @@ fn distribute<C: Send>(
 fn literal(out: &mut impl Write, value: &Value, column: Column) -> Result<()> {
     match (column, value) {
         (_, Value::NULL) => write!(out, "NULL")?,
+        (Column::Native(field), v) if field.exact() => {
+            let token = field
+                .token(v)
+                .filter(|s| field.accepts(s))
+                .ok_or("non-reversible native value")?;
+            out.write_all(token.as_bytes())?;
+        }
         (Column::Native(field), Value::Bytes(bytes)) => {
             if !field.valid(bytes) {
                 return Err(format!("invalid {field:?} wire value").into());
             }
             match field {
+                Native::Float | Native::Double | Native::Set(_) | Native::Enum(_) => unreachable!(),
                 Native::Year => out.write_all(bytes)?,
                 Native::Bit(_) => write!(out, "X'{}'", hex::encode(bytes))?,
                 Native::Json => write!(out, "_utf8mb4 X'{}'", hex::encode(bytes))?,

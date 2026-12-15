@@ -78,9 +78,10 @@ portable to the target.
 Supported values are NULL, integer types including unsigned, DECIMAL,
 [latin1, utf8mb3, gbk](docs/charset.md) and
 utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families,
-DATE, DATETIME, TIMESTAMP, TIME and [JSON, BIT and YEAR](docs/native-types.md).
-Text and binary values use hex literals. Other types (including floating
-point and spatial), other text charsets and unsupported EXTRA attributes
+DATE, DATETIME, TIMESTAMP, TIME, [JSON, BIT and YEAR](docs/native-types.md)
+and [FLOAT, DOUBLE, ENUM and SET](docs/exact-types.md).
+Text and binary values use hex literals. Other types (including spatial),
+other text charsets and unsupported EXTRA attributes
 fail the export.
 
 ### Moving temporal data between time zones
@@ -370,7 +371,9 @@ unset MYLOADER_USER MYLOADER_PASSWORD
   dumps. Verification recomputes contents from those files on each retry.
   Missing or incompatible state is rejected. There is no migration or
   fallback to trusting a count.
-* Each row uses the exporter's column order and text protocol bytes. NULL
+* Each row uses the exporter's column order. FLOAT and DOUBLE use the same
+  binary read and canonical scientific notation as export. ENUM and SET use
+  unsigned ordinals and masks. Other columns retain their wire bytes. NULL
   has its own marker. Non-NULL fields carry lengths and exact bytes after
   hex decoding or removal of temporal quotes. UTC keeps TIMESTAMP instants
   comparable across server zones. DATE, DATETIME and signed TIME retain

@@ -51,8 +51,8 @@ pub fn schema(reader: impl Read, table: &str) -> io::Result<Columns> {
         let rest = rest.trim_end_matches(',');
         let (ty, options) = rest.split_once(' ').unwrap_or((rest, ""));
         let (kind, fsp) = ty.split_once('(').unwrap_or((ty, ""));
-        if matches!(kind, "bit" | "year" | "json") {
-            let native = Native::parse(ty).ok_or_else(invalid)?;
+        if Native::recognized(kind) {
+            let native = Native::parse(rest).ok_or_else(invalid)?;
             let field = Column::Native(native);
             if columns.insert(name.to_owned(), field).is_some() {
                 return Err(invalid());

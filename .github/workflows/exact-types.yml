@@ -1,0 +1,22 @@
+name: Native numeric and member values
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ['8.0', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - name: Compare prepared binary rows and test interrupted restores
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client-8.0 python3-venv
+          python3 -m venv "$RUNNER_TEMP/probe"
+          "$RUNNER_TEMP/probe/bin/pip" install mysql-connector-python==9.4.0
+          "$RUNNER_TEMP/probe/bin/python" -Bu tests/exact_types.py --docker ${{ matrix.mysql }}

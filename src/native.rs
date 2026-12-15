@@ -1,20 +1,48 @@
 //! Native tokens that must be interpreted using the declared MySQL type.
 use mysql::{prelude::Queryable, Conn};
 
+mod exact;
+pub use exact::{members, Projection};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Native {
     Json,
     Bit(usize),
     Year,
+    Float,
+    Double,
+    Enum(u64),
+    Set(u64),
 }
 
 impl Native {
+    pub fn recognized(kind: &str) -> bool {
+        matches!(
+            kind,
+            "json" | "year" | "bit" | "float" | "double" | "enum" | "set"
+        )
+    }
+
     pub fn parse(ty: &str) -> Option<Self> {
-        match ty {
+        if let Some(args) = ty.strip_prefix("enum(") {
+            let n = members(args)?.count;
+            return (n <= 65535).then_some(Self::Enum(n as u64));
+        }
+        if let Some(args) = ty.strip_prefix("set(") {
+            let n = members(args)?.count;
+            return (n <= 64).then(|| Self::Set(u64::MAX >> (64 - n)));
+        }
+        match ty.split_ascii_whitespace().next()?.trim_end_matches(',') {
+            "float" => Some(Self::Float),
+            "double" => Some(Self::Double),
             "json" => Some(Self::Json),
             "year" | "year(4)" => Some(Self::Year),
-            _ => {
-                let width = ty.strip_prefix("bit(")?.strip_suffix(')')?.parse().ok()?;
+            other => {
+                let width = other
+                    .strip_prefix("bit(")?
+                    .strip_suffix(')')?
+                    .parse()
+                    .ok()?;
                 (1..=64).contains(&width).then_some(Self::Bit(width))
             }
         }
@@ -26,6 +54,9 @@ impl Native {
             Self::Json => std::str::from_utf8(bytes).is_ok_and(|text| {
                 serde_json::from_str::<&serde_json::value::RawValue>(text).is_ok()
             }),
+            Self::Float | Self::Double | Self::Enum(_) | Self::Set(_) => {
+                std::str::from_utf8(bytes).is_ok_and(|s| self.canonical(s))
+            }
             Self::Year => {
                 bytes == b"0000"
                     || (bytes.len() == 4
@@ -46,7 +77,9 @@ impl Native {
             return true;
         }
         let prefix = match self {
-            Self::Year => return self.valid(token.as_bytes()),
+            Self::Float | Self::Double | Self::Enum(_) | Self::Set(_) | Self::Year => {
+                return self.valid(token.as_bytes())
+            }
             Self::Bit(_) => "X'",
             Self::Json => "_utf8mb4 X'",
         };
