@@ -70,7 +70,16 @@ fn parse(name: &str) -> Option<Step> {
 
 impl Plan {
     pub fn seal(dir: &Path, written: usize) -> io::Result<()> {
-        Self::write_pending_manifest(dir, written, None)?;
+        Self::seal_snapshot(dir, written, None)
+    }
+
+    pub fn seal_snapshot(dir: &Path, written: usize, metadata: Option<&str>) -> io::Result<()> {
+        if let Some(text) = metadata {
+            let mut f = fs::File::create_new(dir.join("metadata"))?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+        }
+        Self::publish(dir, written, None, metadata)?;
         fs::remove_file(dir.join("dump.partial"))
     }
 
@@ -81,12 +90,24 @@ impl Plan {
         written: usize,
         expected: Option<&[u8]>,
     ) -> io::Result<()> {
+        Self::publish(dir, written, expected, None)
+    }
+
+    fn publish(
+        dir: &Path,
+        written: usize,
+        expected: Option<&[u8]>,
+        metadata: Option<&str>,
+    ) -> io::Result<()> {
         let plan = Self::inventory(dir, true).map_err(io::Error::other)?;
-        if !plan.native || plan.files.len() != written {
+        if !plan.native
+            || plan.files.len() != written
+            || (expected.is_none() && plan.metadata != metadata.is_some())
+        {
             return Err(io::Error::other("unexpected output inventory"));
         }
         plan.validate_streams(dir)?;
-        let bytes = plan.manifest(dir)?;
+        let bytes = plan.manifest(dir, metadata)?;
         if expected.is_some_and(|target| target != bytes) {
             return Err(io::Error::other(
                 "reconstructed manifest or SHA-256 mismatch",
@@ -100,7 +121,7 @@ impl Plan {
     pub fn scan(dir: &Path) -> Result<Self, String> {
         let mut plan = Self::inventory(dir, false)?;
         if plan.native {
-            let expected = plan.manifest(dir).map_err(|e| e.to_string())?;
+            let expected = plan.manifest(dir, None).map_err(|e| e.to_string())?;
             let mut actual = Vec::new();
             fs::File::open(dir.join(MANIFEST))
                 .and_then(|f| f.take(expected.len() as u64 + 1).read_to_end(&mut actual))
@@ -128,14 +149,38 @@ impl Plan {
 
     // Reconstruct the canonical inventory from validated filenames only.
     // No path from an untrusted manifest is ever opened.
-    fn manifest(&self, dir: &Path) -> io::Result<Vec<u8>> {
-        let mut bytes = b"mydumper-rs v1 sha256\n".to_vec();
+    fn manifest(&self, dir: &Path, captured: Option<&str>) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if self.metadata {
+            let mut data = Vec::new();
+            fs::File::open(dir.join("metadata"))?
+                .take(1_048_577)
+                .read_to_end(&mut data)?;
+            if data.is_empty()
+                || data.len() > 1_048_576
+                || captured.is_some_and(|s| s.as_bytes() != data)
+            {
+                return Err(io::Error::other("invalid snapshot metadata"));
+            }
+            writeln!(
+                bytes,
+                "mydumper-rs v2 sha256\n{:x} {} metadata",
+                Sha256::digest(&data),
+                data.len()
+            )?;
+        } else {
+            writeln!(bytes, "mydumper-rs v1 sha256")?;
+        }
         for name in self.files.values() {
             let mut hash = Sha256::new();
             let size = io::copy(&mut fs::File::open(dir.join(name))?, &mut hash)?;
             writeln!(bytes, "{:x} {size} {name}", hash.finalize())?;
         }
-        writeln!(bytes, "complete {}", self.files.len())?;
+        writeln!(
+            bytes,
+            "complete {}",
+            self.files.len() + usize::from(self.metadata)
+        )?;
         Ok(bytes)
     }
 
@@ -208,7 +253,7 @@ impl Plan {
                 _ => {}
             }
         }
-        if native && (metadata || files.values().any(|n| !sql_name(n).ends_with(NATIVE))) {
+        if native && files.values().any(|n| !sql_name(n).ends_with(NATIVE)) {
             return Err("mixed native and legacy dump".into());
         }
         Ok(Self {
@@ -254,7 +299,10 @@ impl Plan {
 
     pub fn describe(&self) {
         if self.native {
-            println!("native v1 manifest and SHA-256 verified");
+            println!(
+                "native v{} manifest and SHA-256 verified",
+                if self.metadata { 2 } else { 1 }
+            );
         } else if self.metadata {
             println!("metadata present (completeness unverified)");
         }

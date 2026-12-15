@@ -1,0 +1,19 @@
+name: Snapshot position
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  position:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ['8.0', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client-8.0
+          python3 -u tests/position.py ${{ matrix.mysql }}

@@ -229,3 +229,38 @@ fn reject_damaged_delta() {
         c.reject(["materialize", "a", "d", "out"]);
     }
 }
+
+#[test]
+fn position_is_a_verified_non_sql_delta_entry() {
+    let c = Case::new();
+    for (dir, metadata) in [
+        ("a", None),
+        ("b", Some("[source]\nSOURCE_LOG_POS = 42\n")),
+        ("c", Some("[source]\nSOURCE_LOG_POS = 43\n")),
+    ] {
+        let d = c.0.join(dir);
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("dump.partial"), "").unwrap();
+        fs::write(d.join("db-schema-create.native.sql"), "db").unwrap();
+        Plan::seal_snapshot(&d, 1, metadata).unwrap();
+        let plan = Plan::scan(&d).unwrap();
+        assert_eq!(plan.schemas().count(), 1);
+        assert!(plan.tables().is_empty());
+    }
+    for (base, next, d, out) in [
+        ("a", "b", "ab", "to-b"),
+        ("b", "c", "bc", "to-c"),
+        ("c", "a", "ca", "to-a"),
+    ] {
+        c.run(["pack", base, next, d], true);
+        c.run(["materialize", base, d, out], true);
+        assert_eq!(c.files(next), c.files(out));
+    }
+    fs::write(c.0.join("bc/metadata"), "[source]\nSOURCE_LOG_POS = 44\n").unwrap();
+    c.reject(["materialize", "b", "bc", "damaged"]);
+    let d = c.0.join("b");
+    fs::write(d.join("metadata"), "[source]\nSOURCE_LOG_POS = 44\n").unwrap();
+    assert!(Plan::scan(&d).is_err());
+    fs::remove_file(d.join("metadata")).unwrap();
+    assert!(Plan::scan(&d).is_err());
+}
