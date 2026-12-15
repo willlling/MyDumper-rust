@@ -16,6 +16,7 @@ use std::{
 };
 
 mod batch;
+mod locked;
 
 const HELP: &str =
     "Usage: myloader-rs DIRECTORY [--dry-run | --execute CONNECTION [--login-path NAME] [--batch-native]] [--threads 1..32]
@@ -244,6 +245,9 @@ fn run(args: &[String]) -> Result<(), String> {
     {
         return Err("--foreign-keys cannot use batch or resume".into());
     }
+    if opts.iter().any(|arg| arg == locked::FLAG) {
+        return locked::run(dir, opts);
+    }
     if dir.starts_with('-') {
         return Err(help());
     }
@@ -319,6 +323,9 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {
+        println!("{}", locked::HELP);
+    }
     match run(&args) {
         Ok(()) => {
             if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {

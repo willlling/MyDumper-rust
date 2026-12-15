@@ -47,6 +47,11 @@ one independent file per schema or chunk. Each file is finalized, flushed
 and synced before sealing. Zstd output includes a frame checksum.
 The restore command is identical for all modes.
 
+For [MyISAM and MEMORY alongside InnoDB](docs/locked.md), freeze DDL and
+grants, then explicitly select `--lock-tables-ddl-frozen SECONDS`. This
+serial mode blocks writers and requires `--restore-locked-exclusive` on
+a trusted, empty, exclusive restore instance.
+
 Use the option order shown and a positive row limit. By default the Rust mysql driver
 uses one connection, one read-only REPEATABLE READ transaction with
 WITH CONSISTENT SNAPSHOT, and one streaming SELECT per table. InnoDB row
