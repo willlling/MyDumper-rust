@@ -337,7 +337,10 @@ impl Dump<'_> {
                 return Err("parallel export cancelled".into());
             }
             let row = source(row)?;
-            if !check.is_empty() && !matches!(&row[columns.len()], Value::Bytes(b) if b == b"1") {
+            if !check.is_empty()
+                && !matches!(&row[columns.len()], Value::Int(1) | Value::UInt(1))
+                && !matches!(&row[columns.len()], Value::Bytes(b) if b == b"1")
+            {
                 return Err(format!("lossy text value or generated result in {t}").into());
             }
             if chunk.is_none() {

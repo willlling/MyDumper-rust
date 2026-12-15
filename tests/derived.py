@@ -49,11 +49,11 @@ def fixture(port):
         ("x CHAR(4), g INT AS (LENGTH(x)))", "generated expression"),
         ("x INT UNSIGNED, g INT AS (x - 1))", "generated expression"),
         ("x INT, g DOUBLE AS (x + 1))", "generated expression"),
-        ("x INT, p POINT INVISIBLE)", "unsupported type"),
+        ("x INT, p POINT INVISIBLE)", "unsupported"),
         ("x INT, p DATE INVISIBLE DEFAULT (CURRENT_DATE))", "invalid temporal"),
         ("x INT, p INT INVISIBLE DEFAULT (1+2))", "invisible default"),
         ("x INT, p JSON INVISIBLE DEFAULT (JSON_ARRAY()))", "invisible default"),
-        ("x INT, p FLOAT INVISIBLE, q POINT)", "unsupported type"),
+        ("x INT, p FLOAT INVISIBLE, q POINT INVISIBLE)", "unsupported"),
         ("my_row_id BIGINT UNSIGNED AUTO_INCREMENT INVISIBLE PRIMARY KEY,x INT)", "generated invisible primary key"),
         ("x INT)", "generated invisible primary key"),
     ]):

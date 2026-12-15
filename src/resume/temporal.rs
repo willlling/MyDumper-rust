@@ -133,6 +133,7 @@ pub(super) struct Layout<'a> {
     prefix: String,
     fields: Vec<Column<'a>>,
     pub temporal: bool,
+    pub special: bool,
     pub json: Vec<&'a str>,
     pub typed: bool,
     pub writable: String,
@@ -187,9 +188,10 @@ impl<'a> Layout<'a> {
             prefix: format!("INSERT INTO `{table}` ({}) VALUES (", names.join(",")),
             fields,
             temporal,
+            special: layout.special,
             json,
-            typed: typed || layout.special,
-            writable: layout.list(),
+            typed,
+            writable: names.join(","),
         })
     }
 

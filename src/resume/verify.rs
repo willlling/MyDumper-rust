@@ -88,6 +88,7 @@ pub(super) fn table(
     for name in &layout.json {
         myloader_rs::native::check_json(c, backup.db, table, name)?;
     }
+    let source = format!("`{}`.`{table}`", backup.db);
     let salt: Vec<u8> =
         sql(c.query_first("SELECT RANDOM_BYTES(32)"))?.ok_or("missing verification salt")?;
     let seed = Sha256::new_with_prefix(salt);
@@ -95,10 +96,7 @@ pub(super) fn table(
     // complete ordered column list against every INSERT, even for keyless rows.
     // Compare stored bytes, including non-UTF-8 text, against native hex.
     sql(c.query_drop("SET character_set_results=binary"))?;
-    let rows = sql(c.query_iter(format!(
-        "SELECT {} FROM `{}`.`{table}`",
-        layout.writable, backup.db
-    )))?;
+    let rows = sql(c.query_iter(format!("SELECT {} FROM {source}", layout.writable)))?;
     let columns = rows
         .columns()
         .as_ref()
