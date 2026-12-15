@@ -378,8 +378,8 @@ impl Dump<'_> {
             Self::prepare(&mut reader)?;
             // Sample once all readers are ready, before either control
             // connection is opened. Keep the reader I/O timeouts unchanged.
-            if let Some(guard) = self.guard.filter(|_| i == threads) {
-                guard.check(opts.clone())?;
+            if let Some(guard) = self.guard.as_ref().filter(|_| i == threads) {
+                guard.check(opts.clone(), self.db)?;
             }
             readers.push(reader);
         }
@@ -674,7 +674,7 @@ fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match run(&args) {
         Ok(()) if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") => {
-            println!("{}", snapshot::HELP);
+            println!("{}\n{}", snapshot::HELP, guard::USAGE);
             ExitCode::SUCCESS
         }
         Ok(()) => ExitCode::SUCCESS,
