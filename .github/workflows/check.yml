@@ -19,7 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --locked
-      - name: Verify TLS, client certificates and sockets on private MySQL 8 instances
+      - name: Check mysql uses the empty built-in root table
+        run: |
+          cargo tree --locked -p mysql --depth 1 --prefix none |
+            grep -Fx "webpki-roots v0.26.11 ($PWD/crates/no-default-roots)"
+      - name: Verify identity, dual roots, expiry, mTLS and sockets on private MySQL 8 instances
         run: |
           sudo apt-get update
           sudo apt-get install -y mysql-client-8.0 mysql-server-core-8.0

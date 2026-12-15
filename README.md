@@ -7,8 +7,8 @@ This unofficial implementation covers a subset of MyLoader stages.
 For a trusted sealed native backup, [restore under a new database name](docs/remap.md)
 with `-B` on an instance that already contains other databases.
 
-See [Connection options](docs/connections.md) for verified TCP with optional
-client certificates, Unix sockets and private configuration files. The
+See [Connection options](docs/connections.md) for `--ssl-mode=VERIFY_IDENTITY`,
+explicit CA bundles, client certificates, Unix sockets and private files. The
 examples below use the original local defaults.
 
 ## Export one database with mydumper-rs

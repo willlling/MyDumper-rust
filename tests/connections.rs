@@ -105,3 +105,65 @@ fn dry_run_never_opens_defaults() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("Usage:"));
 }
+
+#[test]
+fn identity_is_the_only_explicit_mode() {
+    for mode in [
+        "DISABLED",
+        "PREFERRED",
+        "REQUIRED",
+        "VERIFY_CA",
+        "verify-ca",
+        "unknown",
+        "",
+    ] {
+        for host in ["localhost", "127.0.0.1", "db.example"] {
+            for ca in ["", " --ssl-ca=/ca"] {
+                assert!(
+                    parse(&format!("--port=3306 --host={host} --ssl-mode={mode}{ca}")).is_err()
+                );
+            }
+        }
+    }
+    for args in [
+        "--port 3306 --ssl-mode=VERIFY_IDENTITY",
+        "--socket /s --ssl-mode VERIFY_IDENTITY",
+        "--port=3306 --ssl-ca=/ca --ssl-mode=VERIFY_IDENTITY --ssl-mode verify_identity",
+        "--port=3306 --ssl-ca=/ca --ssl-mode",
+        "--port=3306 --ssl-ca=/ca --ssl-mode=VERIFY_IDENTITY=DISABLED",
+    ] {
+        assert!(parse(args).is_err(), "{args}");
+    }
+    for args in [
+        "--port 3306",
+        "--socket /s",
+        "--port=3306 --ssl-ca=/ca",
+        "--port 3306 --ssl-mode verify_identity --ssl-ca /ca",
+    ] {
+        parse(args).unwrap();
+    }
+}
+
+#[test]
+fn file_and_cli_share_one_policy_without_overrides() {
+    let file = NamedTempFile::new().unwrap();
+    let args = format!("--defaults-file={} --port 3306", file.path().display());
+    let base = "[client]\nuser=demo\npassword=test\nssl-mode=VERIFY_IDENTITY\n";
+    fs::write(file.path(), base).unwrap();
+    assert!(parse(&args).is_err());
+    let split = format!("{args} --ssl-ca=/roots");
+    let native = mysql::Opts::from(parse(&split).unwrap().native("unused").unwrap());
+    let ssl = native.get_ssl_opts().unwrap();
+    assert_eq!(
+        ssl.root_cert_path().unwrap(),
+        std::path::Path::new("/roots")
+    );
+    assert!(!ssl.accept_invalid_certs() && !ssl.skip_domain_validation());
+    for mode in ["VERIFY_IDENTITY", "DISABLED"] {
+        assert!(parse(&format!("{split} --ssl-mode={mode}")).is_err());
+        assert!(parse(&format!("--ssl-mode {mode} {split}")).is_err());
+        fs::write(file.path(), format!("{base}ssl-mode={mode}\n")).unwrap();
+        assert!(parse(&split).is_err());
+        fs::write(file.path(), base).unwrap();
+    }
+}
