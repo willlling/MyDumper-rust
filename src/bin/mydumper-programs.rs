@@ -1,4 +1,6 @@
 //! Separate, bounded native profile. No SQL file is exposed to legacy loaders.
+#[path = "mydumper-programs/binding.rs"]
+mod binding;
 #[path = "mydumper-programs/grammar.rs"]
 mod grammar;
 
@@ -16,9 +18,16 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const HELP: &str =
-    "mydumper-programs dump|restore DIRECTORY --database DB CONNECTION (see docs/programs.md)";
+    "mydumper-programs dump|restore|dump-only|restore-only DIRECTORY --database DB CONNECTION (see docs/programs.md)";
 const LIMIT: u64 = 8 * 1024 * 1024;
-const FILE: &str = "programs-v1.sha256";
+const FULL: &str = "programs-v1";
+const ONLY: &str = "programs-only-v1";
+
+#[derive(PartialEq, Debug)]
+enum TableMap {
+    Keys(BTreeMap<String, Vec<i32>>),
+    Existing(binding::Bindings),
+}
 // Sorted by stage (1F, 2P, 3E), then name. Last fields are SQL mode and SHOW CREATE.
 type Object = (String, String, String, String);
 
@@ -26,15 +35,33 @@ type Object = (String, String, String, String);
 struct Archive {
     db: String,
     owner: String,
-    tables: BTreeMap<String, Vec<i32>>,
+    tables: TableMap,
     objects: Vec<Object>,
 }
 
 impl Archive {
+    fn format(&self) -> &'static str {
+        match self.tables {
+            TableMap::Keys(_) => FULL,
+            TableMap::Existing(_) => ONLY,
+        }
+    }
+
     fn bytes(&self) -> Result<Vec<u8>> {
-        let data = serde_json::to_vec(&(&self.db, &self.owner, &self.tables, &self.objects))?;
-        let mut bytes =
-            format!("mydumper-rs programs-v1 {:x}\n", Sha256::digest(&data)).into_bytes();
+        let data = match &self.tables {
+            TableMap::Keys(keys) => {
+                serde_json::to_vec(&(&self.db, &self.owner, keys, &self.objects))?
+            }
+            TableMap::Existing(map) => {
+                serde_json::to_vec(&(&self.db, &self.owner, map, &self.objects))?
+            }
+        };
+        let mut bytes = format!(
+            "mydumper-rs {} {:x}\n",
+            self.format(),
+            Sha256::digest(&data)
+        )
+        .into_bytes();
         bytes.extend(data);
         if bytes.len() as u64 > LIMIT {
             return Err("program archive exceeds 8 MiB".into());
@@ -42,10 +69,11 @@ impl Archive {
         Ok(bytes)
     }
 
-    fn read(dir: &Path) -> Result<Self> {
-        let path = dir.join(FILE);
+    fn read(dir: &Path, only: bool) -> Result<Self> {
+        let format = if only { ONLY } else { FULL };
+        let path = dir.join(format!("{format}.sha256"));
         if fs::read_dir(dir)?.count() != 1 || !path.symlink_metadata()?.is_file() {
-            return Err("expected only programs-v1.sha256".into());
+            return Err(format!("expected only {format}.sha256").into());
         }
         let mut bytes = Vec::new();
         fs::File::open(path)?
@@ -54,8 +82,15 @@ impl Archive {
         let idx = bytes
             .iter()
             .position(|&b| b == b'\n')
-            .ok_or("missing programs-v1 header")?;
-        let (db, owner, tables, objects) = serde_json::from_slice(&bytes[idx + 1..])?;
+            .ok_or("missing archive header")?;
+        let payload = &bytes[idx + 1..];
+        let (db, owner, tables, objects) = if only {
+            let (db, owner, map, objects) = serde_json::from_slice(payload)?;
+            (db, owner, TableMap::Existing(map), objects)
+        } else {
+            let (db, owner, keys, objects) = serde_json::from_slice(payload)?;
+            (db, owner, TableMap::Keys(keys), objects)
+        };
         let archive = Self {
             db,
             owner,
@@ -63,7 +98,7 @@ impl Archive {
             objects,
         };
         if archive.bytes()? != bytes {
-            return Err("programs-v1 manifest or SHA-256 mismatch".into());
+            return Err("archive manifest or SHA-256 mismatch".into());
         }
         Ok(archive)
     }
@@ -78,37 +113,54 @@ impl Archive {
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
-        temp.persist_noclobber(dir.join(FILE))?;
+        temp.persist_noclobber(dir.join(format!("{}.sha256", self.format())))?;
         Ok(())
     }
 
     fn restore(&self, c: &mut Conn, statements: Vec<(&str, String)>) -> Result<()> {
         let db = &self.db;
-        c.query_drop(format!("CREATE DATABASE `{db}` CHARACTER SET utf8mb4 COLLATE {COLLATION} DEFAULT ENCRYPTION='N'"))?;
-        c.query_drop(format!("USE `{db}`"))?;
-        for (t, ids) in &self.tables {
-            c.query_drop(table(t))?;
-            for chunk in ids.chunks(512) {
-                let values = chunk
-                    .iter()
-                    .map(|id| format!("({id})"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                c.query_drop(format!("INSERT INTO `{t}` VALUES {values}"))?;
+        if let TableMap::Keys(keys) = &self.tables {
+            c.query_drop(format!("CREATE DATABASE `{db}` CHARACTER SET utf8mb4 COLLATE {COLLATION} DEFAULT ENCRYPTION='N'"))?;
+            c.query_drop(format!("USE `{db}`"))?;
+            for (t, ids) in keys {
+                c.query_drop(table(t))?;
+                for chunk in ids.chunks(512) {
+                    let values = chunk
+                        .iter()
+                        .map(|id| format!("({id})"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    c.query_drop(format!("INSERT INTO `{t}` VALUES {values}"))?;
+                }
             }
+        } else {
+            let existing = snapshot(c, db, self.owner.clone(), true)?;
+            if !existing.objects.is_empty() || existing.tables != self.tables {
+                return Err(
+                    "expected no programs and exact matching tables, schema and row contents"
+                        .into(),
+                );
+            }
+            c.query_drop(format!("USE `{db}`"))?;
         }
         for (mode, ddl) in statements {
             c.query_drop(format!("SET SESSION sql_mode='{mode}'"))?;
             c.query_drop(ddl)?;
         }
-        if &capture(c, db, self.owner.clone())? != self {
+        if &snapshot(
+            c,
+            db,
+            self.owner.clone(),
+            matches!(self.tables, TableMap::Existing(_)),
+        )? != self
+        {
             return Err("restored catalog or data differs, discard target".into());
         }
         Ok(())
     }
 }
 
-fn guard(c: &mut Conn, db: &str, restore: bool) -> Result<String> {
+fn guard(c: &mut Conn, db: &str, restore: bool, only: bool) -> Result<String> {
     let owner: String = c
         .query_first("SELECT CURRENT_USER()")?
         .ok_or("missing account")?;
@@ -147,8 +199,9 @@ fn guard(c: &mut Conn, db: &str, restore: bool) -> Result<String> {
         "SELECT schema_name FROM information_schema.schemata
          WHERE BINARY schema_name NOT IN ('mysql','sys','information_schema','performance_schema')",
     )?;
-    if (restore && !schemas.is_empty()) || (!restore && schemas != [db]) {
-        return Err("expected isolated single source schema or empty target".into());
+    let empty = restore && !only;
+    if (empty && !schemas.is_empty()) || (!empty && schemas != [db]) {
+        return Err("unexpected schema inventory for this operation".into());
     }
     let grants: Option<u8> = c.exec_first(
         "SELECT EXISTS(SELECT 1 FROM mysql.procs_priv WHERE LOWER(Db)=?)
@@ -173,15 +226,24 @@ fn field(row: &Row, i: usize) -> Result<String> {
         .ok_or("missing SHOW CREATE metadata".into())
 }
 
-fn capture(c: &mut Conn, db: &str, owner: String) -> Result<Archive> {
+fn snapshot(c: &mut Conn, db: &str, owner: String, only: bool) -> Result<Archive> {
+    c.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
+    c.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")?;
+    let archive = capture(c, db, owner, only)?;
+    c.query_drop("COMMIT")?;
+    Ok(archive)
+}
+
+fn capture(c: &mut Conn, db: &str, owner: String, only: bool) -> Result<Archive> {
     let valid: Option<u8> = c.exec_first(
         "SELECT EXISTS(SELECT 1 FROM information_schema.schemata
           WHERE BINARY schema_name=? AND default_collation_name='utf8mb4_0900_ai_ci' AND default_encryption='NO')
         AND NOT EXISTS(SELECT 1 FROM information_schema.triggers WHERE trigger_schema=?)
-        AND NOT EXISTS(SELECT 1 FROM information_schema.key_column_usage WHERE referenced_table_schema=?)
+        AND NOT EXISTS(SELECT 1 FROM information_schema.key_column_usage
+          WHERE referenced_table_schema=? OR (table_schema=? AND referenced_table_schema IS NOT NULL))
         AND NOT EXISTS(SELECT 1 FROM information_schema.events WHERE event_schema=? AND
           (status<>'DISABLED' OR time_zone<>'+00:00' OR last_executed IS NOT NULL OR ends IS NOT NULL OR event_comment<>''))",
-        (db, db, db, db),
+        (db, db, db, db, db),
     )?;
     if valid != Some(1) {
         return Err("unsupported database, trigger, foreign key or event metadata".into());
@@ -194,7 +256,8 @@ fn capture(c: &mut Conn, db: &str, owner: String) -> Result<Archive> {
     if names.len() > 64 {
         return Err("too many tables".into());
     }
-    let mut tables = BTreeMap::new();
+    let mut keys = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
     for (t, kind, engine) in names {
         if !name(&t) || kind != "BASE TABLE" || engine != "InnoDB" {
             return Err("unsupported table".into());
@@ -202,7 +265,13 @@ fn capture(c: &mut Conn, db: &str, owner: String) -> Result<Archive> {
         let row: Row = c
             .query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`"))?
             .ok_or("missing table")?;
-        if field(&row, 1)? != table(&t) {
+        let ddl = field(&row, 1)?;
+        if only {
+            let fingerprint = binding::fingerprint(c, db, &t, &ddl)?;
+            bindings.insert(t, fingerprint);
+            continue;
+        }
+        if ddl != table(&t) {
             return Err("expected canonical id INT PRIMARY KEY table".into());
         }
         let ids: Vec<i32> = c.query(format!(
@@ -211,8 +280,13 @@ fn capture(c: &mut Conn, db: &str, owner: String) -> Result<Archive> {
         if ids.len() > 10000 {
             return Err("too many rows".into());
         }
-        tables.insert(t, ids);
+        keys.insert(t, ids);
     }
+    let tables = if only {
+        TableMap::Existing(bindings)
+    } else {
+        TableMap::Keys(keys)
+    };
     let mut objects = Vec::new();
     let items: Vec<(String, String)> = c.exec(
         "SELECT routine_type,routine_name FROM information_schema.routines WHERE routine_schema=?
@@ -258,6 +332,7 @@ fn capture(c: &mut Conn, db: &str, owner: String) -> Result<Archive> {
 fn run(args: &[String]) -> Result<()> {
     if matches!(args, [arg] if arg=="--help" || arg=="-h") {
         println!("{HELP}");
+        println!("dump-only saves programs and table fingerprints only. Restore table data independently before restore-only.");
         return Ok(());
     }
     let [op, path, flag, db, rest @ ..] = args else {
@@ -266,7 +341,10 @@ fn run(args: &[String]) -> Result<()> {
     if flag != "--database"
         || !name(db)
         || !myloader_rs::database(db)
-        || !matches!(op.as_str(), "dump" | "restore")
+        || !matches!(
+            op.as_str(),
+            "dump" | "restore" | "dump-only" | "restore-only"
+        )
     {
         return Err(HELP.into());
     }
@@ -275,25 +353,31 @@ fn run(args: &[String]) -> Result<()> {
         return Err(HELP.into());
     }
     let dir = Path::new(path);
-    if op == "dump" {
+    let only = op.ends_with("-only");
+    if matches!(op.as_str(), "dump" | "dump-only") {
         let mut c = Conn::new(conn.native("MYDUMPER")?)?;
-        let owner = guard(&mut c, db, false)?;
-        c.query_drop("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
-        c.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")?;
-        let archive = capture(&mut c, db, owner)?;
-        c.query_drop("COMMIT")?;
-        archive.save(dir)
+        let owner = guard(&mut c, db, false, only)?;
+        let archive = snapshot(&mut c, db, owner, only)?;
+        archive.save(dir)?;
+        if only {
+            println!("Programs only. Table data and schema were fingerprinted but not backed up.")
+        }
+        Ok(())
     } else {
-        let archive = Archive::read(dir)?;
+        let archive = Archive::read(dir, only)?;
         let statements = archive.statements()?;
         if archive.db != *db {
             return Err("schema mismatch".into());
         }
         let mut c = Conn::new(conn.native("MYLOADER")?)?;
-        if guard(&mut c, db, true)? != archive.owner {
+        if guard(&mut c, db, true, only)? != archive.owner {
             return Err("DEFINER mismatch".into());
         }
-        archive.restore(&mut c, statements)
+        archive.restore(&mut c, statements)?;
+        if only {
+            println!("Restored programs only. Existing table definitions and contents verified.")
+        }
+        Ok(())
     }
 }
 

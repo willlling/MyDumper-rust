@@ -56,12 +56,9 @@ impl Archive {
             || !myloader_rs::database(&self.db)
             || self.objects.is_empty()
             || self.objects.len() > 256
-            || self.tables.len() > 64
-            || self.tables.iter().any(|(t, ids)| {
-                !name(t) || ids.len() > 10000 || ids.windows(2).any(|p| p[0] >= p[1])
-            })
+            || !self.tables.valid()
         {
-            return Err("invalid programs-v1 scope, identity or table data".into());
+            return Err("invalid program scope, identity or table data".into());
         }
         let mut functions = BTreeSet::new();
         let mut result = Vec::new();
@@ -107,7 +104,7 @@ impl Archive {
                             .strip_prefix(" FROM `")
                             .and_then(|s| s.strip_suffix("` WHERE id = p"))
                             .ok_or(INVALID)?;
-                        if !self.tables.contains_key(t) {
+                        if !self.tables.supports_lookup(t) {
                             return Err(INVALID.into());
                         }
                         format!(" FROM `{t}` WHERE id = p")
@@ -156,8 +153,10 @@ fn calendar() {
 
 #[test]
 fn only_canonical_single_statements() {
-    let mut archive=Archive{
-        db:"demo".into(), owner:"owner@localhost".into(), tables:Default::default(),
+    let mut archive = Archive {
+        db: "demo".into(),
+        owner: "owner@localhost".into(),
+        tables: super::TableMap::Keys(Default::default()),
         objects: vec![("1F".into(),"fn_scale".into(),DEFAULT.into(),
             "CREATE DEFINER=`owner`@`localhost` FUNCTION `fn_scale`(p INT) RETURNS int\n    NO SQL\n    DETERMINISTIC\n    SQL SECURITY INVOKER\nRETURN p * 3".into())],
     };
