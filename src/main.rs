@@ -223,12 +223,13 @@ fn strip_mode(opts: &[String], foreign: bool) -> Result<&[String], String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    // Give the strict append parser the entire command before any other mode consumes flags.
+    if args.iter().any(|s| s == "--append-native") {
+        return resume::append::run(args);
+    }
     if matches!(args,[s] if s=="--help" || s=="-h") {
         println!("{}", help());
         return Ok(());
-    }
-    if args.iter().any(|s| s == "--append-native") {
-        return resume::append::run(args);
     }
     if args
         .iter()
