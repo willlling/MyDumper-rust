@@ -15,6 +15,7 @@ const MANIFEST: &str = "mydumper-rs.manifest";
 const NATIVE: &str = ".native.sql";
 
 pub mod foreign;
+pub mod views;
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Step {
@@ -26,6 +27,7 @@ enum Step {
 pub struct Plan {
     files: BTreeMap<Step, String>,
     metadata: bool,
+    views: bool,
     native: bool,
     verified: Option<Vec<u8>>,
 }
@@ -121,22 +123,32 @@ impl Plan {
     }
 
     pub fn scan(dir: &Path) -> Result<Self, String> {
-        Self::scan_mode(dir, false)
+        Self::scan_mode(dir, false, false)
     }
 
     pub fn scan_foreign(dir: &Path) -> Result<(Self, foreign::ForeignKeys), String> {
-        let plan = Self::scan_mode(dir, true)?;
+        let plan = Self::scan_mode(dir, true, false)?;
         let keys = foreign::ForeignKeys::read(dir, &plan)?;
         Ok((plan, keys))
     }
 
+    pub fn scan_views(dir: &Path) -> Result<(Self, foreign::ForeignKeys, views::Views), String> {
+        let plan = Self::scan_mode(dir, false, true)?;
+        let keys = foreign::ForeignKeys::read(dir, &plan)?;
+        let views = views::Views::read(dir, &keys)?;
+        Ok((plan, keys, views))
+    }
+
     pub fn pending_foreign(dir: &Path) -> Result<foreign::ForeignKeys, String> {
         let plan = Self::inventory(dir, true)?;
-        plan.require_mode(true)?;
+        plan.require_mode(!plan.views, plan.views)?;
         foreign::ForeignKeys::read(dir, &plan)
     }
 
-    fn require_mode(&self, foreign: bool) -> Result<(), String> {
+    fn require_mode(&self, foreign: bool, views: bool) -> Result<(), String> {
+        if self.views != views {
+            return Err("view files require matching --views mode".into());
+        }
         if self
             .files
             .values()
@@ -147,9 +159,9 @@ impl Plan {
         Ok(())
     }
 
-    fn scan_mode(dir: &Path, foreign: bool) -> Result<Self, String> {
+    fn scan_mode(dir: &Path, foreign: bool, views: bool) -> Result<Self, String> {
         let mut plan = Self::inventory(dir, false)?;
-        plan.require_mode(foreign)?;
+        plan.require_mode(foreign, views)?;
         if plan.native {
             let expected = plan.manifest(dir, None).map_err(|e| e.to_string())?;
             let mut actual = Vec::new();
@@ -181,7 +193,15 @@ impl Plan {
     // No path from an untrusted manifest is ever opened.
     fn manifest(&self, dir: &Path, captured: Option<&str>) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        if self.metadata {
+        if self.views {
+            let data = views::bytes(dir)?;
+            writeln!(
+                bytes,
+                "mydumper-rs v3 sha256\n{:x} {} views.json",
+                Sha256::digest(&data),
+                data.len()
+            )?;
+        } else if self.metadata {
             let mut data = Vec::new();
             fs::File::open(dir.join("metadata"))?
                 .take(1_048_577)
@@ -209,7 +229,7 @@ impl Plan {
         writeln!(
             bytes,
             "complete {}",
-            self.files.len() + usize::from(self.metadata)
+            self.files.len() + usize::from(self.metadata || self.views)
         )?;
         Ok(bytes)
     }
@@ -219,6 +239,7 @@ impl Plan {
         let mut native = false;
         let mut metadata = false;
         let mut foreign = None;
+        let mut views = false;
         let mut names = BTreeSet::new();
         for result in fs::read_dir(dir).map_err(|e| format!("cannot scan {dir:?}: {e}"))? {
             let entry = result.map_err(|e| e.to_string())?;
@@ -230,6 +251,10 @@ impl Plan {
                 return Err(format!("expected regular file: {name:?}"));
             }
             if sealing && name == "dump.partial" {
+                continue;
+            }
+            if name == "views.json" {
+                views = true;
                 continue;
             }
             if name == MANIFEST {
@@ -244,7 +269,9 @@ impl Plan {
             if files.len() >= MAX_FILES {
                 return Err(format!("more than {MAX_FILES} SQL files"));
             }
-            let stem = sql_name(&name).strip_suffix(".fk.native.sql");
+            let stem = sql_name(&name)
+                .strip_suffix(".fk.native.sql")
+                .or_else(|| sql_name(&name).strip_suffix(".views.native.sql"));
             if foreign
                 .replace(stem.is_some())
                 .is_some_and(|mode| mode != stem.is_some())
@@ -276,6 +303,12 @@ impl Plan {
         if files.is_empty() {
             return Err("no SQL files".into());
         }
+        if files
+            .values()
+            .any(|n| sql_name(n).ends_with(".views.native.sql") != views)
+        {
+            return Err("invalid view inventory".into());
+        }
         if metadata && foreign == Some(true) {
             return Err("foreign key files cannot include metadata".into());
         }
@@ -300,6 +333,7 @@ impl Plan {
         }
         Ok(Self {
             files,
+            views,
             metadata,
             native,
             verified: None,
@@ -343,7 +377,13 @@ impl Plan {
         if self.native {
             println!(
                 "native v{} manifest and SHA-256 verified",
-                if self.metadata { 2 } else { 1 }
+                if self.views {
+                    3
+                } else if self.metadata {
+                    2
+                } else {
+                    1
+                }
             );
         } else if self.metadata {
             println!("metadata present (completeness unverified)");
