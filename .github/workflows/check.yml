@@ -13,6 +13,18 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo run --locked -- fixtures/shop --dry-run
 
+  connections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - name: Verify TLS, client certificates and sockets on private MySQL 8 instances
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client-8.0 mysql-server-core-8.0
+          python3 -u tests/connections.py
+
   mysql8:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

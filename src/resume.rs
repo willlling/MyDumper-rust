@@ -1,11 +1,11 @@
 //! Serial native restore. One unpooled session owns both the advisory lock
 //! and every transaction. Losing it always terminates this invocation.
 use myloader_rs::{compression, identifier, Plan};
-use mysql::{prelude::Queryable, Conn, OptsBuilder, TxOpts};
+use mysql::{prelude::Queryable, Conn, TxOpts};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
 };
@@ -420,23 +420,19 @@ fn validate(c: &mut Conn, b: &Backup, plan: &Plan, receipt: &Path, binding: &str
     Ok(done)
 }
 
-pub fn restore(dir: &Path, port: u16, receipt: &Path, resume: bool) -> Result<()> {
+pub fn restore(
+    dir: &Path,
+    connection: myloader_rs::connection::Connection,
+    receipt: &Path,
+    resume: bool,
+) -> Result<()> {
     let plan = Plan::scan(dir)?;
     let b = Backup::new(dir, &plan)?;
     b.walk(&plan, 0, |index, layout| {
         b.rows(index, layout, |_| Ok(())).map(|_| ())
     })
     .map_err(|e| format!("native preflight: {e}"))?;
-    let opts = OptsBuilder::new()
-        .ip_or_hostname(Some("127.0.0.1"))
-        .tcp_port(port)
-        .prefer_socket(false)
-        .user(Some(
-            env::var("MYLOADER_USER").map_err(|_| "missing MYLOADER_USER")?,
-        ))
-        .pass(Some(
-            env::var("MYLOADER_PASSWORD").map_err(|_| "missing MYLOADER_PASSWORD")?,
-        ));
+    let opts = connection.native("MYLOADER")?;
     let mut c = sql(Conn::new(opts))?;
     let (version, uuid): (String, String) =
         sql(c.query_first("SELECT VERSION(),@@server_uuid"))?.ok_or("missing server identity")?;

@@ -14,35 +14,30 @@ use std::{
 mod batch;
 
 const HELP: &str =
-    "Usage: myloader-rs DIRECTORY [--dry-run | --execute --port PORT --login-path NAME] [--threads 1..32]
+    "Usage: myloader-rs DIRECTORY [--dry-run | --execute CONNECTION [--login-path NAME] [--batch-native]] [--threads 1..32]
 Default: validate files and compression and print the plan offline.
-Execute only trusted SQL on an empty, disposable MySQL 8 instance at 127.0.0.1.";
+Execute only trusted SQL on an empty, disposable MySQL 8 instance.
+CONNECTION: [--defaults-file FILE] [--socket PATH | --port PORT [--host HOST] [--ssl-ca CA [--ssl-cert CERT --ssl-key KEY]]].";
 
-struct Target<'a> {
-    port: u16,
-    login: &'a str,
+struct Target {
+    connection: plan::connection::Client,
     batch: bool,
 }
 
-impl Target<'_> {
+impl Target {
     fn client(&self) -> Command {
-        let mut cmd = Command::new("mysql");
-        cmd.arg("--no-defaults")
-            .arg(format!("--login-path={}", self.login))
-            .args(["--protocol=TCP", "--host=127.0.0.1"])
-            .arg(format!("--port={}", self.port))
-            .args([
-                "--batch",
-                "--default-character-set=utf8mb4",
-                "--skip-column-names",
-                "--binary-mode",
-                "--skip-reconnect",
-                "--local-infile=0",
-            ])
-            .env_remove("MYSQL_PWD")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut cmd = self.connection.command();
+        cmd.args([
+            "--batch",
+            "--default-character-set=utf8mb4",
+            "--skip-column-names",
+            "--binary-mode",
+            "--skip-reconnect",
+            "--local-infile=0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
         cmd
     }
 
@@ -65,7 +60,7 @@ impl Target<'_> {
         let status = child.wait().map_err(|e| e.to_string())?;
         if read.is_err() || !status.success() {
             return Err(format!(
-                "mysql preflight failed ({status}), check login and port"
+                "mysql preflight failed ({status}), check connection settings"
             ));
         }
         if bytes != b"0\n" && bytes != b"0\r\n" {
@@ -165,8 +160,8 @@ fn load_tables(
 }
 
 fn help() -> String {
-    format!("{HELP}\n\nNative InnoDB restore on an exclusive target with MYLOADER_USER and MYLOADER_PASSWORD:\n\
-    myloader-rs DIRECTORY --execute --port PORT (--resumable | --resume) RECEIPT\n\
+    format!("{HELP}\n\nNative InnoDB restore on an exclusive target with --defaults-file or MYLOADER_USER and MYLOADER_PASSWORD:\n\
+    myloader-rs DIRECTORY --execute CONNECTION (--resumable | --resume) RECEIPT\n\
     Start on an empty instance with --resumable. Keep the receipt outside the dump.\n\
     --resume verifies committed rows before appending or reporting completion.")
 }
@@ -182,19 +177,23 @@ fn run(args: &[String]) -> Result<(), String> {
     if dir.starts_with('-') {
         return Err(help());
     }
-    if let [execute, p, port, mode, receipt] = opts {
-        if execute == "--execute"
-            && p == "--port"
-            && matches!(mode.as_str(), "--resumable" | "--resume")
-        {
-            let port = port
-                .parse()
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or("invalid TCP port")?;
-            return resume::restore(Path::new(dir), port, Path::new(receipt), mode == "--resume");
+    let (connection, opts) = match opts {
+        [execute, rest @ ..] if execute == "--execute" => {
+            let (connection, rest) = plan::connection::Connection::parse(rest)?;
+            if let [mode, receipt] = rest {
+                if matches!(mode.as_str(), "--resumable" | "--resume") {
+                    return resume::restore(
+                        Path::new(dir),
+                        connection,
+                        Path::new(receipt),
+                        mode == "--resume",
+                    );
+                }
+            }
+            (Some(connection), rest)
         }
-    }
+        _ => (None, opts),
+    };
     let (opts, threads) = match opts {
         [rest @ .., flag, n] if flag == "--threads" => (
             rest,
@@ -205,27 +204,22 @@ fn run(args: &[String]) -> Result<(), String> {
         ),
         _ => (opts, 1),
     };
-    let target = match opts {
-        [] => None,
-        [flag] if flag == "--dry-run" => None,
-        [execute, p, port, l, login, extra @ ..]
-            if execute == "--execute"
-                && p == "--port"
-                && l == "--login-path"
-                && plan::identifier(login)
-                && (extra.is_empty() || matches!(extra, [s] if s == "--batch-native")) =>
-        {
+    let target = match connection {
+        None if opts.is_empty() || matches!(opts,[s] if s=="--dry-run") => None,
+        None => return Err(help()),
+        Some(connection) => {
+            let (login, extra) = match opts {
+                [flag, name, rest @ ..] if flag == "--login-path" => (Some(name.as_str()), rest),
+                _ => (None, opts),
+            };
+            if !(extra.is_empty() || matches!(extra,[s] if s=="--batch-native")) {
+                return Err(help());
+            }
             Some(Target {
-                port: port
-                    .parse()
-                    .ok()
-                    .filter(|&n| n > 0)
-                    .ok_or("invalid TCP port")?,
-                login,
+                connection: connection.client(login)?,
                 batch: !extra.is_empty(),
             })
         }
-        _ => return Err(help()),
     };
     let dir = Path::new(dir);
     let plan = Plan::scan(dir)?;

@@ -15,8 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB --port PORT --rows-per-file N [--compress gzip|zstd] [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
-Reads MYDUMPER_USER and MYDUMPER_PASSWORD from the environment. Trusted loopback MySQL 8 only.";
+const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB CONNECTION --rows-per-file N [--compress gzip|zstd] [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
+CONNECTION: [--defaults-file FILE] [--socket PATH | --port PORT [--host HOST] [--ssl-ca CA [--ssl-cert CERT --ssl-key KEY]]].
+Reads MYDUMPER_USER and MYDUMPER_PASSWORD unless using --defaults-file.";
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -497,22 +498,19 @@ fn run(args: &[String]) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let [dir, d, db, p, port, r, rows, extra @ ..] = args else {
+    let [dir, d, db, rest @ ..] = args else {
         return Err(HELP.into());
     };
-    if dir.starts_with('-')
-        || d != "--database"
-        || !database(db)
-        || p != "--port"
-        || r != "--rows-per-file"
-    {
+    if dir.starts_with('-') || d != "--database" || !database(db) {
         return Err(HELP.into());
     }
-    let port = port
-        .parse::<u16>()
-        .ok()
-        .filter(|&n| n > 0)
-        .ok_or("invalid port")?;
+    let (connection, rest) = myloader_rs::connection::Connection::parse(rest)?;
+    let [r, rows, extra @ ..] = rest else {
+        return Err(HELP.into());
+    };
+    if r != "--rows-per-file" {
+        return Err(HELP.into());
+    }
     let rows = rows
         .parse::<usize>()
         .ok()
@@ -536,16 +534,7 @@ fn run(args: &[String]) -> Result<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
     File::create_new(dir.join("dump.partial"))?;
-    let opts = OptsBuilder::new()
-        .ip_or_hostname(Some("127.0.0.1"))
-        .tcp_port(port)
-        .prefer_socket(false)
-        .user(Some(
-            env::var("MYDUMPER_USER").map_err(|_| "missing MYDUMPER_USER")?,
-        ))
-        .pass(Some(
-            env::var("MYDUMPER_PASSWORD").map_err(|_| "missing MYDUMPER_PASSWORD")?,
-        ));
+    let opts = connection.native("MYDUMPER")?;
     let opts = if threads > 1 {
         bounded(opts, Duration::from_secs(30))
     } else {
