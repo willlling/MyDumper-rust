@@ -239,7 +239,7 @@ impl<'a> Backup<'a> {
                     .strip_suffix('\n')
                     .ok_or_else(|| format!("invalid native framing: {name}"))?;
                 if size as u64 > MAX_SQL
-                    || !(if layout.temporal {
+                    || !(if layout.typed {
                         layout.row(line)
                     } else {
                         insert(line, table)

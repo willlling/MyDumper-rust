@@ -70,10 +70,10 @@ portable to the target.
 
 Supported values are NULL, integer types including unsigned, DECIMAL,
 utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families,
-DATE, DATETIME, TIMESTAMP and TIME. Text and binary values use hex literals.
-Other types (including YEAR, floating point, JSON, BIT and spatial), other
-text charsets and EXTRA attributes outside auto_increment and the automatic
-timestamp clauses below fail the export.
+DATE, DATETIME, TIMESTAMP, TIME and [JSON, BIT and YEAR](docs/native-types.md).
+Text and binary values use hex literals. Other types (including floating
+point and spatial), other text charsets and unsupported EXTRA attributes
+fail the export.
 
 ### Moving temporal data between time zones
 
@@ -349,7 +349,8 @@ unset MYLOADER_USER MYLOADER_PASSWORD
   AUTO_INCREMENT counter), visible triggers, ordered ledger prefix and
   all committed rows. Before appending data or reporting completion, it
   rereads the trusted chunks named by the v1 ledger, checks each chunk's
-  row count and scans each target table once. Tables without committed
+  row count and scans each target table. JSON columns also require a
+  server-side type check per column. Tables without committed
   chunks must be empty. A mismatch stops the run without changing progress.
   Existing v1 receipts work with their matching v1 ledgers and original
   dumps. Verification recomputes contents from those files on each retry.

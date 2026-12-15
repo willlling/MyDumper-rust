@@ -45,7 +45,12 @@ fn native_row(seed: &Sha256, line: &str, prefix: &str) -> Result<Sha256> {
     for value in values.split(',') {
         if value == "NULL" {
             field(&mut row, None);
-        } else if let Some(hex) = value.strip_prefix("X'").and_then(|v| v.strip_suffix('\'')) {
+        } else if let Some(hex) = value
+            .strip_prefix("_utf8mb4 ")
+            .unwrap_or(value)
+            .strip_prefix("X'")
+            .and_then(|v| v.strip_suffix('\''))
+        {
             let bytes = hex::decode(hex).map_err(|_| "invalid committed hex literal")?;
             field(&mut row, Some(&bytes));
         } else if let Some(time) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
@@ -78,6 +83,11 @@ pub(super) fn table(
             Err(format!("target row count mismatch: {table}"))
         };
     }
+    let ddl = backup.schema(schema)?;
+    let layout = Layout::parse(table, &ddl).ok_or("invalid committed schema")?;
+    for name in &layout.json {
+        myloader_rs::native::check_json(c, backup.db, table, name)?;
+    }
     let salt: Vec<u8> =
         sql(c.query_first("SELECT RANDOM_BYTES(32)"))?.ok_or("missing verification salt")?;
     let seed = Sha256::new_with_prefix(salt);
@@ -106,8 +116,6 @@ pub(super) fn table(
     }
 
     let mut expected = Bag::default();
-    let ddl = backup.schema(schema)?;
-    let layout = Layout::parse(table, &ddl).ok_or("invalid committed schema")?;
     for &(index, n) in chunks {
         let name = backup.chunks[index];
         let count = backup.rows(index, &layout, |line| {

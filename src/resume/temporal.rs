@@ -1,5 +1,6 @@
 //! Narrow grammar for the native exporter's SHOW CREATE and row format.
 use super::{identifier, literal};
+use myloader_rs::native::Native;
 
 pub(super) const UTC: &str = "SET SESSION time_zone='+00:00';";
 pub(super) const EXPLICIT: &str = "SET SESSION explicit_defaults_for_timestamp=1;";
@@ -121,16 +122,25 @@ impl Field<'_> {
     }
 }
 
+enum Column<'a> {
+    Temporal(Field<'a>),
+    Native(Native),
+    Plain,
+}
+
 pub(super) struct Layout<'a> {
     prefix: String,
-    fields: Vec<Option<Field<'a>>>,
+    fields: Vec<Column<'a>>,
     pub temporal: bool,
+    pub json: Vec<&'a str>,
+    pub typed: bool,
 }
 
 impl<'a> Layout<'a> {
     pub fn parse(table: &str, ddl: &'a str) -> Option<Self> {
         let mut fields = Vec::new();
         let mut names = Vec::new();
+        let mut json = Vec::new();
         for column in ddl.lines().filter_map(|line| line.strip_prefix("  `")) {
             let (name, spec) = column.split_once("` ")?;
             if !identifier(name) {
@@ -140,6 +150,14 @@ impl<'a> Layout<'a> {
             let (ty, tail) = spec.split_once(' ').unwrap_or((spec, ""));
             let ty = ty.trim_end_matches(',');
             let kind = ty.split('(').next()?;
+            if matches!(kind, "bit" | "json" | "year") {
+                let field = Native::parse(ty)?;
+                if field == Native::Json {
+                    json.push(name);
+                }
+                fields.push(Column::Native(field));
+                continue;
+            }
             fields.push(
                 if matches!(kind, "date" | "datetime" | "time" | "timestamp") {
                     let precision = match ty.strip_prefix(kind)?.as_bytes() {
@@ -151,17 +169,20 @@ impl<'a> Layout<'a> {
                     if !field.defaults(tail) {
                         return None;
                     }
-                    Some(field)
+                    Column::Temporal(field)
                 } else {
-                    None
+                    Column::Plain
                 },
             );
         }
-        let temporal = fields.iter().any(Option::is_some);
+        let temporal = fields.iter().any(|f| matches!(f, Column::Temporal(_)));
+        let typed = fields.iter().any(|f| !matches!(f, Column::Plain));
         Some(Self {
             prefix: format!("INSERT INTO `{table}` ({}) VALUES (", names.join(",")),
             fields,
             temporal,
+            json,
+            typed,
         })
     }
 
@@ -174,9 +195,11 @@ impl<'a> Layout<'a> {
         };
         let mut tokens = values.split(',');
         self.fields.iter().all(|field| {
-            tokens
-                .next()
-                .is_some_and(|v| field.map_or_else(|| literal(v), |f| f.accepts(v)))
+            tokens.next().is_some_and(|v| match field {
+                Column::Plain => literal(v),
+                Column::Temporal(time) => time.accepts(v),
+                Column::Native(native) => native.accepts(v),
+            })
         }) && tokens.next().is_none()
     }
 }

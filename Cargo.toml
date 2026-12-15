@@ -6,6 +6,7 @@ default-run = "myloader-rs"
 publish = false
 
 [dependencies]
+serde_json = { version = "1", features = ["raw_value"] }
 flate2 = "1"
 zstd = "0.13"
 mysql = { version = "26", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }

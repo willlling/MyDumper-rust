@@ -1,13 +1,23 @@
-//! Recognize temporal columns in the exporter's canonical SHOW CREATE output.
+//! Recognize typed columns in the exporter's canonical SHOW CREATE output.
 //! DDL itself remains trusted and is always sent verbatim.
 use super::{invalid, MAX_LINE, MODE, UTC};
+use myloader_rs::native::Native;
 use std::{
     collections::BTreeMap,
     io::{self, Read},
 };
 
 const DEFAULTS: &str = "SET SESSION explicit_defaults_for_timestamp=1;\n";
-pub type Columns = BTreeMap<String, Field>;
+pub type Columns = BTreeMap<String, Column>;
+
+pub enum Column {
+    Temporal(Field),
+    Native(Native),
+}
+
+pub fn needs_utc(columns: &Columns) -> bool {
+    columns.values().any(|f| matches!(f, Column::Temporal(_)))
+}
 
 pub struct Field {
     kind: String,
@@ -41,6 +51,14 @@ pub fn schema(reader: impl Read, table: &str) -> io::Result<Columns> {
         let rest = rest.trim_end_matches(',');
         let (ty, options) = rest.split_once(' ').unwrap_or((rest, ""));
         let (kind, fsp) = ty.split_once('(').unwrap_or((ty, ""));
+        if matches!(kind, "bit" | "year" | "json") {
+            let native = Native::parse(ty).ok_or_else(invalid)?;
+            let field = Column::Native(native);
+            if columns.insert(name.to_owned(), field).is_some() {
+                return Err(invalid());
+            }
+            continue;
+        }
         if !matches!(kind, "timestamp" | "datetime" | "time" | "date") {
             continue;
         }
@@ -53,11 +71,15 @@ pub fn schema(reader: impl Read, table: &str) -> io::Result<Columns> {
             kind: kind.to_owned(),
             precision,
         };
-        if !field.valid_options(options) || columns.insert(name.to_owned(), field).is_some() {
+        if !field.valid_options(options)
+            || columns
+                .insert(name.to_owned(), Column::Temporal(field))
+                .is_some()
+        {
             return Err(invalid());
         }
     }
-    if utc == columns.is_empty() {
+    if utc != needs_utc(&columns) {
         return Err(invalid());
     }
     Ok(columns)

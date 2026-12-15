@@ -4,7 +4,7 @@ use super::{input, Plan, Target};
 use myloader_rs::identifier;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, path::Path};
-use temporal::Columns;
+use temporal::{Column, Columns};
 
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';\n";
 const MAX_ROWS: usize = 512;
@@ -143,7 +143,7 @@ impl<'a> Batch<'a> {
             }
             let header = if bytes == 0 {
                 Some(MODE)
-            } else if bytes == MODE.len() as u64 && !self.columns.is_empty() {
+            } else if bytes == MODE.len() as u64 && temporal::needs_utc(&self.columns) {
                 Some(UTC)
             } else {
                 None
@@ -189,7 +189,7 @@ fn invalid() -> io::Error {
     )
 }
 
-fn parse<'a>(line: &'a str, start: &str, temporal: &Columns) -> Option<(&'a str, &'a str)> {
+fn parse<'a>(line: &'a str, start: &str, typed: &Columns) -> Option<(&'a str, &'a str)> {
     let sql = line.strip_suffix(";\n")?;
     let (columns, tuple) = sql.strip_prefix(start)?.split_once(") VALUES ")?;
     let mut values = tuple.strip_prefix('(')?.strip_suffix(')')?;
@@ -202,24 +202,31 @@ fn parse<'a>(line: &'a str, start: &str, temporal: &Columns) -> Option<(&'a str,
         if i > 0 {
             values = values.strip_prefix(',')?;
         }
-        values = if let Some(field) = temporal.get(name) {
+        values = if let Some(field) = typed.get(name) {
             if !seen.insert(name) {
                 return None;
             }
-            if let Some(rest) = values.strip_prefix("NULL") {
-                rest
-            } else {
-                let (value, rest) = values.strip_prefix('\'')?.split_once('\'')?;
-                if !field.valid(value) {
-                    return None;
+            let end = values.find(',').unwrap_or(values.len());
+            let (token, rest) = values.split_at(end);
+            let valid = match field {
+                Column::Native(native) => native.accepts(token),
+                Column::Temporal(time) => {
+                    token == "NULL"
+                        || token
+                            .strip_prefix('\'')
+                            .and_then(|v| v.strip_suffix('\''))
+                            .is_some_and(|v| time.valid(v))
                 }
-                rest
+            };
+            if !valid {
+                return None;
             }
+            rest
         } else {
             literal(values)?
         };
     }
-    (values.is_empty() && seen.len() == temporal.len())
+    (values.is_empty() && seen.len() == typed.len())
         .then(|| (&sql[..sql.len() - tuple.len()], tuple))
 }
 

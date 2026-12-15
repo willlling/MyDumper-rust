@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+pub mod native;
+
 pub const MAX_FILES: usize = 100_000;
 const MANIFEST: &str = "mydumper-rs.manifest";
 const NATIVE: &str = ".native.sql";
