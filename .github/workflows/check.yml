@@ -70,3 +70,4 @@ jobs:
           apt-get download mysql-server-core-8.0
           dpkg-deb -x mysql-server-core-8.0_*.deb "$RUNNER_TEMP/mysql"
           PATH="$RUNNER_TEMP/mysql/usr/sbin:$PATH" python3 -u benchmarks/mysql8.py
+          PATH="$RUNNER_TEMP/mysql/usr/sbin:$PATH" python3 -u tests/snapshot.py --release

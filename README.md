@@ -58,7 +58,11 @@ metadata and file count. Each row becomes one INSERT. Keep statements
 under client/server packet limits. Chunks replay in source scan order,
 which can vary between runs. Empty tables have only DDL.
 
-This first version requires direct global SELECT, TRIGGER and EVENT grants
+For [single-session exports with narrower grants](docs/snapshot.md), append
+`--no-locks` or `--backup-lock` after optional compression. Both modes
+exclude parallel readers. The latter requires BACKUP_ADMIN and allows DML.
+
+Default and parallel exports require direct global SELECT, TRIGGER and EVENT grants
 for metadata visibility. Use an isolated test account with no partial
 revokes or object filtering. These are broad privileges. Use matching
 server versions, case-sensitive schema names and ordinary standalone

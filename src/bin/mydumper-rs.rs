@@ -68,6 +68,10 @@ fn ranges(min: i128, max: i128, readers: usize) -> Vec<KeyRange> {
         .collect()
 }
 
+#[path = "mydumper-rs/snapshot.rs"]
+mod snapshot;
+use snapshot::Snapshot;
+
 struct Dump<'a> {
     guard: Option<guard::Guard>,
     dir: &'a Path,
@@ -76,6 +80,7 @@ struct Dump<'a> {
     compression: Compression,
     written: AtomicUsize,
     cancelled: AtomicBool,
+    snapshot: Snapshot,
 }
 
 impl Dump<'_> {
@@ -278,21 +283,6 @@ impl Dump<'_> {
     }
 
     fn prepare(c: &mut Conn) -> Result<()> {
-        let version: String =
-            source(c.query_first("SELECT VERSION()"))?.ok_or("missing version")?;
-        if !version.starts_with("8.") {
-            return Err("requires MySQL 8".into());
-        }
-        // Require direct grants so metadata filtering cannot silently hide objects.
-        let grants: Option<u64> = source(c.query_first(
-            "SELECT COUNT(DISTINCT privilege_type)
-          FROM information_schema.user_privileges
-          WHERE REPLACE(grantee, CHAR(39), '')=CURRENT_USER()
-          AND privilege_type IN ('SELECT','TRIGGER','EVENT')",
-        ))?;
-        if grants != Some(3) {
-            return Err("requires direct global SELECT, TRIGGER and EVENT privileges".into());
-        }
         source(c.query_drop("SET NAMES utf8mb4"))?;
         source(c.query_drop(MODE))?;
         source(c.query_drop(UTC))?;
@@ -343,6 +333,7 @@ impl Dump<'_> {
         let mut readers = Vec::new();
         for i in 1..=threads {
             let mut reader = source(Conn::new(opts.clone()))?;
+            self.snapshot.prepare(&mut reader, self.db)?;
             Self::prepare(&mut reader)?;
             // Sample once all readers are ready, before either control
             // connection is opened. Keep the reader I/O timeouts unchanged.
@@ -376,6 +367,7 @@ impl Dump<'_> {
         for reader in &mut readers {
             source(reader.query_drop("COMMIT"))?;
         }
+        self.snapshot.release(&mut readers[0])?;
         drop(readers);
         for (name, count) in tables.iter().zip(counts) {
             println!("{name}: {count} rows");
@@ -553,6 +545,7 @@ fn finish(out: BufWriter<Stream<File>>) -> Result<()> {
 }
 
 fn run(args: &[String]) -> Result<()> {
+    let (args, snapshot) = Snapshot::parse(args);
     if matches!(args,[s] if s=="--help"||s=="-h") {
         println!("{HELP}\nAppend --snapshot-position local|replica only with --threads and --allow-global-read-lock.");
         return Ok(());
@@ -597,6 +590,9 @@ fn run(args: &[String]) -> Result<()> {
         return Err("long query guard requires --threads 2..16 --allow-global-read-lock".into());
     }
     let mut builder = DirBuilder::new();
+    if snapshot != Snapshot::Default && threads != 1 {
+        return Err("explicit single-session snapshot cannot use parallel readers".into());
+    }
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
@@ -615,12 +611,18 @@ fn run(args: &[String]) -> Result<()> {
         compression,
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
+        snapshot,
     }
     .export(opts, threads, split, capture)
 }
 
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    match run(&args) {
+        Ok(()) if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") => {
+            println!("{}", snapshot::HELP);
+            ExitCode::SUCCESS
+        }
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
