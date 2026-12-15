@@ -1,6 +1,7 @@
 //! Narrow grammar for the native exporter's SHOW CREATE and row format.
 use super::{identifier, literal};
 use myloader_rs::native::Native;
+use myloader_rs::spatial::Spatial;
 
 pub(super) const UTC: &str = "SET SESSION time_zone='+00:00';";
 pub(super) const EXPLICIT: &str = "SET SESSION explicit_defaults_for_timestamp=1;";
@@ -124,6 +125,7 @@ impl Field<'_> {
 
 enum Column<'a> {
     Temporal(Field<'a>),
+    Spatial(Spatial),
     Native(Native),
     Plain,
 }
@@ -170,6 +172,8 @@ impl<'a> Layout<'a> {
                         return None;
                     }
                     Column::Temporal(field)
+                } else if Spatial::recognized(ty) {
+                    Column::Spatial(Spatial::parse(spec)?)
                 } else {
                     Column::Plain
                 },
@@ -199,6 +203,7 @@ impl<'a> Layout<'a> {
                 Column::Plain => literal(v),
                 Column::Temporal(time) => time.accepts(v),
                 Column::Native(native) => native.accepts(v),
+                Column::Spatial(field) => field.accepts(v),
             })
         }) && tokens.next().is_none()
     }

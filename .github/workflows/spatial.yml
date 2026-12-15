@@ -1,0 +1,19 @@
+name: Native spatial round trip
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  spatial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - run: docker build -t spatial-test - < tests/resume.Dockerfile
+      - name: Check spatial bytes, SRIDs, axes, indexes and interrupted restores
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/tests:/tmp/restore/tests:ro" \
+            -v "$PWD/target/debug/myloader-rs:/tmp/restore/target/debug/myloader-rs:ro" \
+            -v "$PWD/target/debug/mydumper-rs:/tmp/restore/target/debug/mydumper-rs:ro" \
+            spatial-test python3 -Bu tests/spatial.py

@@ -98,7 +98,7 @@ impl Target {
             return Err("--batch-native requires a native dump".into());
         }
         let schemas = if self.batch {
-            batch::preflight(dir, plan)?
+            batch::preflight(dir, plan, false)?
         } else {
             Default::default()
         };
@@ -299,6 +299,9 @@ fn run(args: &[String]) -> Result<(), String> {
     } else {
         (Plan::scan(dir)?, None)
     };
+    if plan.is_native() && !target.as_ref().is_some_and(|target| target.batch) {
+        batch::preflight(dir, &plan, true)?;
+    }
     if target.is_none() {
         println!("dry run (offline)");
     }

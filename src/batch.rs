@@ -16,7 +16,11 @@ type Schemas<'a> = BTreeMap<(&'a str, &'a str), &'a str>;
 
 // Retain only paths. Even with many wide tables, column metadata lives
 // for one table at a time during validation and one per active worker.
-pub fn preflight<'a>(dir: &Path, plan: &'a Plan) -> Result<Schemas<'a>, String> {
+pub fn preflight<'a>(
+    dir: &Path,
+    plan: &'a Plan,
+    spatial_only: bool,
+) -> Result<Schemas<'a>, String> {
     let mut schemas = Schemas::new();
     let mut groups = BTreeMap::new();
     for (db, files) in plan.tables() {
@@ -24,6 +28,9 @@ pub fn preflight<'a>(dir: &Path, plan: &'a Plan) -> Result<Schemas<'a>, String> 
     }
     for (name, db) in plan.schemas() {
         let Some(db) = db else {
+            if spatial_only {
+                continue;
+            }
             // Database files never have temporal session directives.
             let prefix = format!("{MODE}CREATE DATABASE `");
             let mut buf = vec![0; prefix.len()];
@@ -40,7 +47,26 @@ pub fn preflight<'a>(dir: &Path, plan: &'a Plan) -> Result<Schemas<'a>, String> 
             .and_then(|(_, tail)| tail.split_once("-schema"))
             .map(|(t, _)| t)
             .ok_or("invalid table schema")?;
+        let files = groups.remove(&(db, table));
+        let spatial = input(&dir.join(name))
+            .and_then(has_spatial)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if spatial_only && !spatial {
+            continue;
+        }
         let columns = read_schema(dir, name, table)?;
+        let mut ddl = String::new();
+        let validate = if spatial {
+            input(&dir.join(name))
+                .and_then(|r| r.take(MAX_LINE as u64 + 1).read_to_string(&mut ddl))
+                .map_err(|e| format!("{name}: {e}"))?;
+            Some(
+                super::resume::spatial_rows(table, &ddl)
+                    .ok_or_else(|| format!("{name}: invalid native schema"))?,
+            )
+        } else {
+            None
+        };
         if !columns.is_empty() {
             schemas.insert((db, table), name);
         }
@@ -49,11 +75,16 @@ pub fn preflight<'a>(dir: &Path, plan: &'a Plan) -> Result<Schemas<'a>, String> 
             limit: MAX_LINE - 256,
             columns,
         };
-        if let Some(files) = groups.remove(&(db, table)) {
+        if let Some(files) = files {
+            let mode = if spatial_only { "spatial" } else { "batch" };
             for file in files {
                 input(&dir.join(file))
-                    .and_then(|r| batch.copy(r, io::sink()))
-                    .map_err(|e| format!("{file}: batch preflight: {e}"))?;
+                    .and_then(|r| {
+                        batch.copy_checked(r, io::sink(), |line| {
+                            validate.as_ref().is_none_or(|check| check(line))
+                        })
+                    })
+                    .map_err(|e| format!("{file}: {mode} preflight: {e}"))?;
             }
         }
     }
@@ -61,6 +92,31 @@ pub fn preflight<'a>(dir: &Path, plan: &'a Plan) -> Result<Schemas<'a>, String> 
         return Err("missing native table schema".into());
     }
     Ok(schemas)
+}
+
+// Ordinary restore streams trusted SQL. Only spatial tables need the
+// bounded native parser on this path. Inspect canonical SHOW CREATE lines.
+fn has_spatial(reader: impl Read) -> io::Result<bool> {
+    let mut input = BufReader::new(reader);
+    let mut prefix = Vec::new();
+    loop {
+        // 64-byte native identifier plus quoting, whitespace and type.
+        prefix.clear();
+        if input.by_ref().take(128).read_until(b'\n', &mut prefix)? == 0 {
+            return Ok(false);
+        }
+        if String::from_utf8_lossy(&prefix)
+            .strip_prefix("  `")
+            .and_then(|s| s.split_once("` "))
+            .and_then(|(_, spec)| spec.split_whitespace().next())
+            .is_some_and(|ty| myloader_rs::spatial::Spatial::recognized(ty.trim_end_matches(',')))
+        {
+            return Ok(true);
+        }
+        if !prefix.ends_with(b"\n") {
+            input.skip_until(b'\n')?;
+        }
+    }
 }
 
 fn read_schema(dir: &Path, name: &str, table: &str) -> Result<Columns, String> {
@@ -119,7 +175,16 @@ impl<'a> Batch<'a> {
         })
     }
 
-    pub fn copy(&self, input: impl Read, mut out: impl Write) -> io::Result<u64> {
+    pub fn copy(&self, input: impl Read, out: impl Write) -> io::Result<u64> {
+        self.copy_checked(input, out, |_| true)
+    }
+
+    fn copy_checked(
+        &self,
+        input: impl Read,
+        mut out: impl Write,
+        check: impl Fn(&str) -> bool,
+    ) -> io::Result<u64> {
         let mut input = BufReader::new(input);
         let mut line = String::new();
         let mut statement = String::new();
@@ -154,6 +219,9 @@ impl<'a> Batch<'a> {
                 }
                 out.write_all(expected.as_bytes())?;
             } else {
+                if !line.strip_suffix('\n').is_some_and(&check) {
+                    return Err(invalid());
+                }
                 let (prefix, tuple) = parse(&line, &start, &self.columns).ok_or_else(invalid)?;
                 if rows > 0
                     && (rows == MAX_ROWS

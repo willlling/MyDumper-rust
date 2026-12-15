@@ -279,6 +279,13 @@ impl<'a> Backup<'a> {
     }
 }
 
+// Share the exact ordered row grammar with ordinary and batch spatial
+// preflight. Borrow one verified SHOW CREATE body for the table scan.
+pub(super) fn spatial_rows<'a>(table: &str, ddl: &'a str) -> Option<impl Fn(&str) -> bool + 'a> {
+    let layout = Layout::parse(table, ddl)?;
+    Some(move |line: &str| layout.row(line))
+}
+
 fn literal(s: &str) -> bool {
     if s == "NULL" {
         return true;
