@@ -84,6 +84,7 @@ struct Dump<'a> {
     rows: usize,
     compression: Compression,
     foreign: bool,
+    views: bool,
     written: AtomicUsize,
     cancelled: AtomicBool,
     snapshot: Snapshot,
@@ -99,7 +100,13 @@ impl Dump<'_> {
             .writer(File::create_new(self.dir.join(format!(
                 "{}{stem}{}.native.sql{}",
                 self.db,
-                if self.foreign { ".fk" } else { "" },
+                if self.views {
+                    ".views"
+                } else if self.foreign {
+                    ".fk"
+                } else {
+                    ""
+                },
                 self.compression.suffix()
             )))?)?;
         writeln!(out, "{MODE}")?;
@@ -354,12 +361,23 @@ impl Dump<'_> {
              WHERE BINARY table_schema=? ORDER BY BINARY table_name LIMIT 100000",
             (db,),
         ))?;
+        if tables.len() >= 100000 {
+            return Err("catalog limit exceeded".into());
+        }
         let mut names = Vec::new();
+        let mut views = Vec::new();
         for (t, kind, engine) in tables {
+            if self.views && kind == "VIEW" {
+                views.push(t);
+                continue;
+            }
             if !identifier(&t) || kind != "BASE TABLE" || engine.as_deref() != Some("InnoDB") {
                 return Err("unsupported table name, object or engine".into());
             }
             names.push(t);
+        }
+        if self.views {
+            myloader_rs::views::Views::capture(c, db, &views, self.dir)?;
         }
         Ok(names)
     }
@@ -408,6 +426,9 @@ impl Dump<'_> {
         // Compare inside the source snapshot, before committing or publishing.
         if self.foreign {
             let keys = Plan::pending_foreign(self.dir)?;
+            if self.views {
+                myloader_rs::views::Views::read(self.dir, &keys)?;
+            }
             let rows: Vec<Option<String>> = source(readers[0].query(keys.query()))?;
             keys.verify(rows.iter().map(|row| row.as_deref().unwrap_or_default()))?;
         }
@@ -438,7 +459,7 @@ const LOCK_BUDGET: Duration = Duration::from_secs(5);
 fn parallelism(extra: &[String]) -> Result<(usize, bool)> {
     match extra {
         [] => Ok((1, false)),
-        [flag] if flag == "--foreign-keys" => Ok((1, false)),
+        [flag] if flag == "--foreign-keys" || flag == "--views" => Ok((1, false)),
         [flag, n, consent, rest @ ..]
             if flag == "--threads"
                 && consent == "--allow-global-read-lock"
@@ -600,7 +621,7 @@ fn finish(out: BufWriter<Stream<File>>) -> Result<()> {
 fn run(args: &[String]) -> Result<()> {
     let (args, snapshot) = Snapshot::parse(args);
     if matches!(args,[s] if s=="--help"||s=="-h") {
-        println!("{HELP}\nAppend --snapshot-position local|replica only with --threads and --allow-global-read-lock.");
+        println!("{HELP}\nFor serial staged export append --views (includes foreign keys).\nAppend --snapshot-position local|replica only with --threads and --allow-global-read-lock.");
         return Ok(());
     }
     let [dir, d, db, rest @ ..] = args else {
@@ -662,7 +683,8 @@ fn run(args: &[String]) -> Result<()> {
         db,
         rows,
         compression,
-        foreign: extra == ["--foreign-keys"],
+        foreign: extra == ["--foreign-keys"] || extra == ["--views"],
+        views: extra == ["--views"],
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
         snapshot,

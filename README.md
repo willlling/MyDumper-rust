@@ -68,7 +68,9 @@ revokes or object filtering. These are broad privileges. Use matching
 server versions, case-sensitive schema names and ordinary standalone
 InnoDB tables with the ASCII name rules below for databases, tables and
 columns. For [staged native foreign key restore](docs/foreign-keys.md),
-opt in on both export and restore with `--foreign-keys`. By default
+opt in on both export and restore with `--foreign-keys`. For [same-schema
+projection views](docs/views.md), use `--views` on both sides. This mode
+also stages any supported foreign keys. By default
 views, triggers, events, stored routines, foreign keys, other
 engines and generated or invisible columns are rejected. Server accounts,
 grants, external tablespaces and other server configuration are outside

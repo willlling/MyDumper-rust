@@ -181,7 +181,7 @@ fn split(table: &str, sql: &str) -> Result<(String, Vec<Key>), String> {
 }
 
 pub struct ForeignKeys {
-    db: String,
+    pub(crate) db: String,
     pub schemas: BTreeMap<String, String>,
     keys: BTreeMap<String, Key>,
 }
@@ -221,7 +221,7 @@ impl ForeignKeys {
             }
         }
         let db = db.ok_or(INVALID)?;
-        if keys.is_empty() {
+        if keys.is_empty() && !plan.views {
             return Err("no foreign key declarations".into());
         }
         for k in keys.values() {

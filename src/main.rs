@@ -82,7 +82,7 @@ impl Target {
             .output()
             .map_err(|e| e.to_string())?;
         if !output.status.success() {
-            return Err("foreign key operation failed".into());
+            return Err("catalog or DDL operation failed".into());
         }
         String::from_utf8(output.stdout).map_err(|_| "invalid catalog output".into())
     }
@@ -93,6 +93,7 @@ impl Target {
         plan: &Plan,
         threads: usize,
         foreign: Option<&ForeignKeys>,
+        views: Option<&plan::views::Views>,
     ) -> Result<(), String> {
         if self.batch && !plan.is_native() {
             return Err("--batch-native requires a native dump".into());
@@ -105,6 +106,9 @@ impl Target {
         self.check_empty()?;
         if foreign.is_some() && self.query(VISIBLE)?.trim() != "1" {
             return Err("insufficient foreign key catalog visibility or unsupported target".into());
+        }
+        if let Some(views) = views {
+            views.preflight(|sql| self.query(sql))?;
         }
         for (name, db) in plan.schemas() {
             self.send(
@@ -130,6 +134,9 @@ impl Target {
             }
             keys.verify(self.query(&keys.query())?.lines())?;
             println!("foreign keys verified");
+        }
+        if let Some(views) = views {
+            views.restore(|sql| self.query(sql))?;
         }
         Ok(())
     }
@@ -211,13 +218,13 @@ fn help() -> String {
     myloader-rs DIRECTORY --execute CONNECTION (--resumable | --resume) RECEIPT\n\
     Start on an empty instance with --resumable. Keep the receipt outside the dump.\n\
     --resume verifies committed rows before appending or reporting completion.\n\
-    For staged native restore or dry-run append --foreign-keys before optional --threads.")
+    For staged native restore or dry-run append --foreign-keys or --views (includes foreign keys) before optional --threads.")
 }
 
 fn strip_mode(opts: &[String], foreign: bool) -> Result<&[String], String> {
     match opts {
-        [rest @ .., flag] if flag == "--foreign-keys" => Ok(rest),
-        _ if foreign => Err("expected --foreign-keys before optional --threads".into()),
+        [rest @ .., flag] if flag == "--foreign-keys" || flag == "--views" => Ok(rest),
+        _ if foreign => Err("expected --foreign-keys or --views before optional --threads".into()),
         _ => Ok(opts),
     }
 }
@@ -226,6 +233,21 @@ fn run(args: &[String]) -> Result<(), String> {
     if matches!(args,[s] if s=="--help" || s=="-h") {
         println!("{}", help());
         return Ok(());
+    }
+    let views = args.iter().any(|s| s == "--views");
+    if views
+        && args.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "-B" | "--target-database"
+                    | "--foreign-keys"
+                    | "--batch-native"
+                    | "--resume"
+                    | "--resumable"
+            )
+        })
+    {
+        return Err("--views cannot use remap, explicit foreign keys, batch or resume".into());
     }
     if args
         .iter()
@@ -236,7 +258,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let Some((dir, opts)) = args.split_first() else {
         return Err(help());
     };
-    let foreign = opts.iter().any(|arg| arg == "--foreign-keys");
+    let foreign = views || opts.iter().any(|arg| arg == "--foreign-keys");
     if foreign
         && opts
             .iter()
@@ -292,20 +314,26 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     };
     let dir = Path::new(dir);
-    let (plan, keys) = if foreign {
+    let (plan, keys, views) = if views {
+        let (plan, keys, views) = Plan::scan_views(dir)?;
+        (plan, Some(keys), Some(views))
+    } else if foreign {
         let (p, k) = Plan::scan_foreign(dir)?;
         println!("{} deferred foreign keys", k.alters().count());
-        (p, Some(k))
+        (p, Some(k), None)
     } else {
-        (Plan::scan(dir)?, None)
+        (Plan::scan(dir)?, None, None)
     };
     if target.is_none() {
         println!("dry run (offline)");
     }
     plan.describe();
+    if let Some(v) = &views {
+        v.describe();
+    }
     if let Some(target) = target {
         target
-            .restore(dir, &plan, threads, keys.as_ref())
+            .restore(dir, &plan, threads, keys.as_ref(), views.as_ref())
             .map_err(|e| {
                 if foreign {
                     format!("{e}. Discard any partial target before retrying")

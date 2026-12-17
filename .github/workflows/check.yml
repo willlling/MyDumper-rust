@@ -62,6 +62,8 @@ jobs:
       - run: cargo build --locked
       - run: sudo apt-get update && sudo apt-get install -y mysql-client-8.0
       - run: bash tests/foreign-keys.sh ${{ matrix.mysql }}
+      - name: Verify staged views on two private servers
+        run: bash tests/views.sh ${{ matrix.mysql }}
 
   release:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
