@@ -6,6 +6,9 @@ from the [MyDumper project's Restore Stages documentation](https://mydumper.gith
 This unofficial implementation covers a subset of MyLoader stages.
 For a trusted sealed native backup, [restore under a new database name](docs/remap.md)
 with `-B` on an instance that already contains other databases.
+To [append rows to matching existing InnoDB tables](docs/append.md), use
+`--append-native` on an exclusive target. All chunks share one transaction.
+Never replay an append whose commit outcome is unknown.
 
 See [Connection options](docs/connections.md) for verified TCP with optional
 client certificates, Unix sockets and private configuration files. The

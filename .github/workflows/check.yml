@@ -49,6 +49,17 @@ jobs:
       - name: Restore into disposable MySQL 8 containers
         run: bash tests/mysql8.sh
 
+  append:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - run: sudo apt-get update && sudo apt-get install -y mysql-client-8.0
+      - name: Append and inject failures between private MySQL 8.0 and 8.4 servers
+        run: python3 -u tests/append.py
+
   foreign-keys:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04

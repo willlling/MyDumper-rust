@@ -230,6 +230,10 @@ fn strip_mode(opts: &[String], foreign: bool) -> Result<&[String], String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    // Give the strict append parser the entire command before any other mode consumes flags.
+    if args.iter().any(|s| s == "--append-native") {
+        return resume::append::run(args);
+    }
     if matches!(args,[s] if s=="--help" || s=="-h") {
         println!("{}", help());
         return Ok(());
@@ -351,6 +355,7 @@ fn main() -> ExitCode {
         Ok(()) => {
             if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {
                 println!("{}", resume::remap::HELP);
+                println!("{}", resume::append::HELP);
                 println!("\nOptional for trusted native InnoDB dumps on an exclusive target:\n\
                     myloader-rs DIRECTORY --execute --port PORT --login-path NAME --batch-native [--threads 1..32]\n\
                     Each batch commits independently. Discard the target on failure. No resume.");

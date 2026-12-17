@@ -45,24 +45,7 @@ pub fn run(args: &[String]) -> Result<()> {
     if backup.db.eq_ignore_ascii_case(target) {
         return Err("target must differ from source".into());
     }
-    let mut schemas = BTreeMap::new();
-    let (database, _) = plan.schemas().next().unwrap();
-    let create = ddl::database(&backup.schema(database)?, backup.db, target)
-        .ok_or("unsupported native database DDL")?;
-    for (name, _) in plan.schemas().skip(1) {
-        let table = name.split_once('.').unwrap().1.split('-').next().unwrap();
-        let body = backup.schema(name)?;
-        let sql = body
-            .strip_prefix(&format!("{UTC}\n{EXPLICIT}\n"))
-            .unwrap_or(&body);
-        ddl::table(sql, table).ok_or_else(|| format!("unsupported native table DDL: {name}"))?;
-        schemas.insert(table, name);
-    }
-    backup.walk(&plan, 0, |i, layout| {
-        backup
-            .rows(i, layout, |line| check_row(layout, line))
-            .map(|_| ())
-    })?;
+    let (create, schemas) = preflight(&backup, &plan, target, check_row)?;
 
     let opts = OptsBuilder::new()
         .ip_or_hostname(Some("127.0.0.1"))
@@ -159,6 +142,36 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     println!("restored {} into {target}", backup.db);
     Ok(())
+}
+
+type Schemas<'a> = BTreeMap<&'a str, &'a str>;
+
+pub(super) fn preflight<'a>(
+    backup: &Backup,
+    plan: &'a Plan,
+    target: &str,
+    validate: fn(&Layout, &str) -> Result<()>,
+) -> Result<(String, Schemas<'a>)> {
+    let mut schemas = BTreeMap::new();
+    let (database, _) = plan.schemas().next().unwrap();
+    let create = ddl::database(&backup.schema(database)?, backup.db, target)
+        .ok_or("unsupported native database DDL")?;
+    for (name, _) in plan.schemas().skip(1) {
+        let table = name.split_once('.').unwrap().1.split('-').next().unwrap();
+        let body = backup.schema(name)?;
+        let sql = body
+            .strip_prefix(&format!("{UTC}\n{EXPLICIT}\n"))
+            .unwrap_or(&body);
+        ddl::table(sql, table).ok_or_else(|| format!("unsupported native table DDL: {name}"))?;
+        schemas.insert(table, name);
+    }
+    backup.walk(plan, 0, |i, layout| {
+        backup
+            .rows(i, layout, |line| validate(layout, line))
+            .map(|_| ())
+    })?;
+
+    Ok((create, schemas))
 }
 
 fn check_row(layout: &Layout, line: &str) -> Result<()> {

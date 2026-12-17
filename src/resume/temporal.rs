@@ -125,7 +125,7 @@ impl Field<'_> {
 enum Column<'a> {
     Temporal(Field<'a>),
     Native(Native),
-    Plain,
+    Plain { kind: &'a str, required: bool },
 }
 
 pub(super) struct Layout<'a> {
@@ -171,12 +171,15 @@ impl<'a> Layout<'a> {
                     }
                     Column::Temporal(field)
                 } else {
-                    Column::Plain
+                    Column::Plain {
+                        kind,
+                        required: tail.split('\'').next()?.contains("NOT NULL"),
+                    }
                 },
             );
         }
         let temporal = fields.iter().any(|f| matches!(f, Column::Temporal(_)));
-        let typed = fields.iter().any(|f| !matches!(f, Column::Plain));
+        let typed = fields.iter().any(|f| !matches!(f, Column::Plain { .. }));
         Some(Self {
             prefix: format!("INSERT INTO `{table}` ({}) VALUES (", names.join(",")),
             fields,
@@ -187,6 +190,16 @@ impl<'a> Layout<'a> {
     }
 
     pub fn row(&self, line: &str) -> bool {
+        self.validate(line, false)
+    }
+
+    // For the restricted SHOW CREATE grammar, also require the exact
+    // numeric vs hex token family. NULL must never allocate an implicit ID.
+    pub fn canonical_row(&self, line: &str) -> bool {
+        self.validate(line, true)
+    }
+
+    fn validate(&self, line: &str, canonical: bool) -> bool {
         let Some(values) = line
             .strip_prefix(&self.prefix)
             .and_then(|v| v.strip_suffix(");"))
@@ -196,7 +209,20 @@ impl<'a> Layout<'a> {
         let mut tokens = values.split(',');
         self.fields.iter().all(|field| {
             tokens.next().is_some_and(|v| match field {
-                Column::Plain => literal(v),
+                Column::Plain { kind, required } if canonical => {
+                    if v == "NULL" {
+                        return !required;
+                    }
+                    literal(v)
+                        && match *kind {
+                            "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
+                                !v.starts_with('X') && !v.contains('.')
+                            }
+                            "decimal" => !v.starts_with('X'),
+                            _ => v.starts_with('X'),
+                        }
+                }
+                Column::Plain { .. } => literal(v),
                 Column::Temporal(time) => time.accepts(v),
                 Column::Native(native) => native.accepts(v),
             })
@@ -207,6 +233,25 @@ impl<'a> Layout<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restricted_rows_require_explicit_ids_and_matching_literal_types() {
+        let ddl = "CREATE TABLE `t` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  `v` varbinary(8) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+        let layout = Layout::parse("t", ddl).unwrap();
+        let row = |values| {
+            layout.canonical_row(&format!("INSERT INTO `t` (`id`,`v`) VALUES ({values});"))
+        };
+        assert!(row("0,X'00ff'") && row("18446744073709551615,NULL"));
+        for bad in [
+            "NULL,NULL",
+            "1.0,NULL",
+            "X'01',NULL",
+            "1,2",
+            "1,NULL); COMMIT; SELECT (1,2",
+        ] {
+            assert!(!row(bad));
+        }
+    }
+
     #[test]
     fn strict_temporal_tokens() {
         for (kind, precision, good, bad) in [
