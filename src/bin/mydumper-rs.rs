@@ -78,6 +78,9 @@ fn ranges(min: i128, max: i128, readers: usize) -> Vec<KeyRange> {
         .collect()
 }
 
+#[path = "mydumper-rs/locked.rs"]
+mod locked;
+
 #[path = "mydumper-rs/snapshot.rs"]
 mod snapshot;
 use snapshot::Snapshot;
@@ -87,6 +90,7 @@ struct Dump<'a> {
     dir: &'a Path,
     db: &'a str,
     rows: usize,
+    locked: Option<Duration>,
     compression: Compression,
     foreign: bool,
     views: bool,
@@ -99,6 +103,9 @@ impl Dump<'_> {
     fn create(&self, stem: &str) -> Result<BufWriter<Stream<File>>> {
         if self.written.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
             return Err("too many SQL files".into());
+        }
+        if self.locked.is_some() {
+            return self.create_locked(stem);
         }
         let mut out = self
             .compression
@@ -422,7 +429,7 @@ impl Dump<'_> {
         Ok(())
     }
 
-    fn catalog(&self, c: &mut Conn) -> Result<Vec<String>> {
+    fn database_schema(&self, c: &mut Conn) -> Result<()> {
         let db = self.db;
         let (actual, ddl): (String, String) =
             source(c.query_first(format!("SHOW CREATE DATABASE `{db}`")))?
@@ -445,6 +452,13 @@ impl Dump<'_> {
                 return Err("cross-database foreign key".into());
             }
         }
+        self.check_objects(c)?;
+        charset::catalog(c, db)?;
+        self.schema("-schema-create", &ddl)
+    }
+
+    fn check_objects(&self, c: &mut Conn) -> Result<()> {
+        let db = self.db;
         let unsupported:Option<u8>=source(c.exec_first("SELECT
             EXISTS(SELECT 1 FROM information_schema.triggers WHERE BINARY trigger_schema=?) OR
             EXISTS(SELECT 1 FROM information_schema.routines WHERE BINARY routine_schema=?) OR
@@ -454,8 +468,12 @@ impl Dump<'_> {
         if unsupported != Some(0) {
             return Err("unsupported trigger, routine, event or foreign key".into());
         }
-        charset::catalog(c, db)?;
-        self.schema("-schema-create", &ddl)?;
+        Ok(())
+    }
+
+    fn catalog(&self, c: &mut Conn) -> Result<Vec<String>> {
+        self.database_schema(c)?;
+        let db = self.db;
         let tables: Vec<(String, String, Option<String>)> = source(c.exec(
             "SELECT table_name,table_type,engine FROM information_schema.tables
              WHERE BINARY table_schema=? ORDER BY BINARY table_name LIMIT 100000",
@@ -489,6 +507,9 @@ impl Dump<'_> {
         split: bool,
         capture: Option<Capture>,
     ) -> Result<()> {
+        if let Some(timeout) = self.locked {
+            return self.export_locked(opts, timeout);
+        }
         let mut readers = Vec::new();
         for i in 1..=threads {
             let mut reader = source(Conn::new(opts.clone()))?;
@@ -769,6 +790,7 @@ fn run(args: &[String]) -> Result<()> {
         _ => (Compression::Plain, extra),
     };
     let (extra, capture) = Capture::parse(extra)?;
+    let (locked, extra) = locked::parse(extra)?;
     let (threads, split) = parallelism(extra)?;
     if capture.is_some() && threads == 1 {
         return Err("snapshot position requires --threads 2..16 --allow-global-read-lock".into());
@@ -796,6 +818,7 @@ fn run(args: &[String]) -> Result<()> {
         dir,
         db,
         rows,
+        locked,
         compression,
         foreign: extra == ["--foreign-keys"] || extra == ["--views"],
         views: extra == ["--views"],
@@ -808,6 +831,9 @@ fn run(args: &[String]) -> Result<()> {
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {
+        println!("{}", locked::HELP);
+    }
     match run(&args) {
         Ok(()) if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") => {
             println!("{}\n{}", snapshot::HELP, guard::USAGE);

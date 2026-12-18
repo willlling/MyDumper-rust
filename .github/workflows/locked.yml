@@ -1,0 +1,20 @@
+name: Locked engine round trip
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  locked:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ['8.0', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked
+      - run: sudo apt-get update && sudo apt-get install -y mysql-client-8.0
+      - run: python3 -u tests/locked.py --docker ${{ matrix.mysql }}
