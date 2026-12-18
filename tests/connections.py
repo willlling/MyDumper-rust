@@ -18,19 +18,33 @@ ROWS = "SELECT id, HEX(v) FROM demo.a ORDER BY id; SELECT * FROM demo.b ORDER BY
 
 
 def certificates():
-    for name in ("ca", "wrong", "server", "client"):
+    for name in ("ca", "wrong", "client", "server"):
         req = ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
                "-subj", f"/CN={name}", "-keyout", name + ".key"]
         if name in ("ca", "wrong"):
             sp.run(req + ["-x509", "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE",
                           "-out", name + ".pem"], check=True, stderr=sp.PIPE)
         else:
-            sp.run(req + ["-out", "req"], check=True, stderr=sp.PIPE)
+            sp.run(req + ["-out", name + ".req"], check=True, stderr=sp.PIPE)
             ext = "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth" if name == "server" else "extendedKeyUsage=clientAuth"
-            Path("ext").write_text("basicConstraints=CA:FALSE\n" + ext + "\n")
-            sp.run(["openssl", "x509", "-sha256", "-req", "-in", "req", "-CA", "ca.pem",
-                    "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "ext",
+            Path(name + ".ext").write_text("basicConstraints=CA:FALSE\n" + ext + "\n")
+            sp.run(["openssl", "x509", "-sha256", "-req", "-in", name + ".req", "-CA", "ca.pem",
+                    "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", name + ".ext",
                     "-out", name + ".pem"], check=True, stderr=sp.PIPE)
+
+    # Reuse the same server key and DNS SAN. Only the issuing root changes.
+    sp.run(["openssl", "x509", "-sha256", "-req", "-in", "server.req", "-CA", "wrong.pem",
+            "-CAkey", "wrong.key", "-CAcreateserial", "-days", "2", "-extfile", "server.ext",
+            "-out", "alternate.pem"], check=True, stderr=sp.PIPE)
+    Path("bundle.pem").write_bytes(Path("ca.pem").read_bytes() + Path("wrong.pem").read_bytes())
+    Path("index").touch()
+    Path("serial.txt").write_text("01\n")
+    Path("ca.cnf").write_text("[ca]\ndefault_ca=test\n[test]\ndatabase=index\nserial=serial.txt\n"
+                              "new_certs_dir=.\ncertificate=ca.pem\nprivate_key=ca.key\n"
+                              "default_md=sha256\npolicy=subject\n[subject]\ncommonName=supplied\n")
+    sp.run(["openssl", "ca", "-batch", "-config", "ca.cnf", "-in", "server.req", "-notext",
+            "-startdate", "200101000000Z", "-enddate", "200102000000Z",
+            "-extfile", "server.ext", "-out", "expired.pem"], check=True, stderr=sp.PIPE)
 
 
 class Instance:
@@ -48,17 +62,24 @@ class Instance:
     def accepts(self):
         return int(self.sql("SHOW GLOBAL STATUS LIKE 'Ssl_finished_accepts'").split()[1])
 
-    def tls(self, user="secure", password=SECRET, ca="ca", host="localhost", identity=True):
+    def writes(self):
+        return self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN "
+                        "('Com_create_db','Com_create_table','Com_insert','Com_update','Com_delete')")
+
+    def tls(self, user="secure", password=SECRET, ca="ca", host="localhost",
+            identity=True, mode="VERIFY_IDENTITY", key="client"):
         config = Path.cwd() / secrets.token_hex(6)
         settings = (f"[client]\nuser={user}\npassword={password}\nhost={host}\nport={self.port}\n"
                     f"ssl-ca={Path.cwd()}/{ca}.pem\n")
+        if mode:
+            settings += f"ssl-mode={mode}\n"
         if identity:
-            settings += f"ssl-cert={Path.cwd()}/client.pem\nssl-key={Path.cwd()}/client.key\n"
+            settings += f"ssl-cert={Path.cwd()}/client.pem\nssl-key={Path.cwd()}/{key}.key\n"
         config.write_text(settings)
         return ["--defaults-file", config]
 
     @contextmanager
-    def start(self, tls=True):
+    def start(self, certificate="server"):
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             self.port = sock.getsockname()[1]
@@ -75,7 +96,7 @@ class Instance:
                             "GRANT ALL ON *.* TO 'secure'@'%';\n")
             args.append(f"--init-file={init}")
         args += [f"--ssl-ca={Path.cwd()}/ca.pem", f"--ssl-key={Path.cwd()}/server.key",
-                 f"--ssl-cert={Path.cwd()}/{'server' if tls else 'missing'}.pem"]
+                 f"--ssl-cert={Path.cwd()}/{certificate}.pem"]
         proc = sp.Popen(args)
         try:
             for _ in range(300):
@@ -119,8 +140,11 @@ def restore(name, opts, *extra, **kw):
 
 
 def reject_target(t, opts):
-    for mode in ([], ["--batch-native"], ["--resumable", "unused"]):
+    before = t.writes()
+    assert before
+    for mode in ([], ["--threads", "2"], ["--batch-native"], ["--resumable", "unused"]):
         restore("serial", opts, *mode, reject=True)
+        assert t.writes() == before
         assert not t.sql(INVENTORY) and not Path("unused").exists()
 
 
@@ -135,15 +159,19 @@ def test():
               "CREATE TABLE demo.b(id INT PRIMARY KEY); INSERT INTO demo.b VALUES(-3),(42)")
         expected = s.sql(ROWS)
         before = s.accepts()
-        dump("serial", s.tls(user="root", identity=False))
+        dump("serial", s.tls(user="root", identity=False, mode=None))
         assert s.accepts() > before
         before = s.accepts()
-        dump("parallel", s.tls(), "--threads", "2", "--allow-global-read-lock", "--split-primary-key")
-        assert s.accepts() >= before + 4
+        dump("parallel", s.tls(), "--threads", "2", "--allow-global-read-lock", "--split-primary-key",
+             "--long-query-guard", "60")
+        assert s.accepts() >= before + 5
         dump("local", s.local)
-        for bad in (dict(ca="wrong"), dict(host=HOST), dict(password=SECRET+"x"), dict(identity=False)):
+        for bad in (dict(ca="wrong"), dict(host=HOST), dict(password=SECRET+"x"), dict(identity=False),
+                    dict(key="server"), dict(mode="VERIFY_CA"), dict(mode="REQUIRED"),
+                    dict(mode="PREFERRED"), dict(mode="DISABLED")):
             dump(secrets.token_hex(6), s.tls(**bad), reject=True)
             reject_target(t, t.tls(**bad))
+        reject_target(t, t.tls() + ["--ssl-mode=VERIFY_IDENTITY"])
         reject_target(t, t.tls() + ["--port", str(t.port)])
         reject_target(t, t.local + ["--host", HOST])
         print("TLS, mTLS, lock sessions and negative preflights passed")
@@ -154,6 +182,15 @@ def test():
             assert t.accepts() > before and t.sql(ROWS) == expected
             restore(name, t.local, reject=True)
             if mode and mode[0] == "--resumable":
+                receipt = Path("receipt").read_bytes()
+                ledger = "SELECT * FROM _myloader_rs_v1.chunks ORDER BY 1"
+                previous = t.sql(ledger)
+                writes = t.writes()
+                for opts in (t.tls(ca="wrong"), t.tls(host=HOST), t.tls(identity=False)):
+                    restore(name, opts, "--resume", "receipt", reject=True)
+                    assert t.writes() == writes
+                    assert t.sql(ROWS) == expected and t.sql(ledger) == previous
+                    assert Path("receipt").read_bytes() == receipt
                 for opts in (t.local, t.tls()):
                     restore(name, opts, "--resume", "receipt")
                     assert t.sql(ROWS) == expected
@@ -165,7 +202,7 @@ def test():
         # Exercise the original credential mechanisms with explicit transport flags.
         sp.run(["mysql_config_editor", "set", "--login-path=test", "--user=secure", "--password"],
                input=SECRET + "\n", text=True, start_new_session=True, check=True, stderr=sp.PIPE)
-        flags = ["--host", "localhost", "--ssl-ca", Path.cwd() / "ca.pem",
+        flags = ["--ssl-mode=VERIFY_IDENTITY", "--host", "localhost", "--ssl-ca", Path.cwd() / "ca.pem",
                  "--ssl-cert", Path.cwd() / "client.pem", "--ssl-key", Path.cwd() / "client.key"]
         os.environ.update(MYDUMPER_USER="secure", MYDUMPER_PASSWORD=SECRET)
         dump("flags", [*flags, "--port", str(s.port)])
@@ -173,7 +210,23 @@ def test():
         assert t.sql(ROWS) == expected
         t.sql("DROP DATABASE demo")
         print("Serial, parallel, socket, batch, resume and login-path round trips passed")
-    with target.start(tls=False) as t:
+    with target.start("alternate") as t:
+        # An ambient root must not supplement --ssl-ca in either backend.
+        os.environ["SSL_CERT_FILE"] = str(Path.cwd() / "wrong.pem")
+        reject_target(t, t.tls())
+        for ca in ("wrong", "bundle"):
+            restore("serial", t.tls(ca=ca), "--threads", "2")
+            assert t.sql(ROWS) == expected
+            dump("alternate-" + ca, t.tls(ca=ca))
+            dump("untrusted-" + ca, t.tls(), reject=True)
+            t.sql("DROP DATABASE demo")
+        del os.environ["SSL_CERT_FILE"]
+        print("Second issuer accepted only with explicit root or bundle")
+    with target.start("expired") as t:
+        assert t.sql("SHOW GLOBAL STATUS LIKE 'Ssl_server_not_after'").endswith("2020 GMT")
+        reject_target(t, t.tls())
+        print("Expired server certificate rejected")
+    with target.start("missing") as t:
         assert t.sql("SHOW GLOBAL STATUS LIKE 'Ssl_server_not_after'").strip() == "Ssl_server_not_after"
         opts = t.tls(user="root", identity=False)
         reject_target(t, opts)

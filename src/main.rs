@@ -21,7 +21,7 @@ const HELP: &str =
     "Usage: myloader-rs DIRECTORY [--dry-run | --execute CONNECTION [--login-path NAME] [--batch-native]] [--threads 1..32]
 Default: validate files and compression and print the plan offline.
 Execute only trusted SQL on an empty, disposable MySQL 8 instance.
-CONNECTION: [--defaults-file FILE] [--socket PATH | --port PORT [--host HOST] [--ssl-ca CA [--ssl-cert CERT --ssl-key KEY]]].";
+CONNECTION: [--defaults-file FILE] [--socket PATH | --port PORT [--host HOST] [[--ssl-mode=VERIFY_IDENTITY] --ssl-ca CA [--ssl-cert CERT --ssl-key KEY]]].";
 
 struct Target {
     connection: plan::connection::Client,

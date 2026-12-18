@@ -17,7 +17,7 @@ use std::{
 };
 
 const HELP: &str = "Usage: mydumper-rs DIRECTORY --database DB CONNECTION --rows-per-file N [--compress gzip|zstd] [--threads 2..16 --allow-global-read-lock [--split-primary-key]]
-CONNECTION: [--defaults-file FILE] [--socket PATH | --port PORT [--host HOST] [--ssl-ca CA [--ssl-cert CERT --ssl-key KEY]]].
+CONNECTION: [--defaults-file FILE] [--socket PATH | --port PORT [--host HOST] [[--ssl-mode=VERIFY_IDENTITY] --ssl-ca CA [--ssl-cert CERT --ssl-key KEY]]].
 Reads MYDUMPER_USER and MYDUMPER_PASSWORD unless using --defaults-file.";
 const MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO';";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

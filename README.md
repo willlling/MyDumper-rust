@@ -10,8 +10,8 @@ To [append rows to matching existing InnoDB tables](docs/append.md), use
 `--append-native` on an exclusive target. All chunks share one transaction.
 Never replay an append whose commit outcome is unknown.
 
-See [Connection options](docs/connections.md) for verified TCP with optional
-client certificates, Unix sockets and private configuration files. The
+See [Connection options](docs/connections.md) for `--ssl-mode=VERIFY_IDENTITY`,
+explicit CA bundles, client certificates, Unix sockets and private files. The
 examples below use the original local defaults.
 
 ## Export one database with mydumper-rs

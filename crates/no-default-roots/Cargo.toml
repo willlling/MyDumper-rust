@@ -1,0 +1,9 @@
+[package]
+name = "webpki-roots"
+version = "0.26.11"
+edition = "2021"
+publish = false
+description = "Empty trust anchor table for this application's mysql 26 rustls backend"
+
+[dependencies]
+rustls-pki-types = "1"

@@ -9,7 +9,12 @@ use std::{
 };
 use tempfile::TempDir;
 
-const KEYS: &[&str] = &["host", "port", "socket", "ssl-ca", "ssl-cert", "ssl-key"];
+// If built without our workspace patch, refuse to compile with public roots.
+const _: () = assert!(webpki_roots::TLS_SERVER_ROOTS.is_empty());
+
+const KEYS: &[&str] = &[
+    "host", "port", "socket", "ssl-mode", "ssl-ca", "ssl-cert", "ssl-key",
+];
 
 enum Endpoint {
     Socket(String),
@@ -91,12 +96,23 @@ impl Connection {
     pub fn parse(mut args: &[String]) -> Result<(Self, &[String]), String> {
         let mut opts = Options::new();
         let mut defaults = None;
-        while let [flag, value, rest @ ..] = args {
+        while let [flag, tail @ ..] = args {
             let Some(k) = flag.strip_prefix("--") else {
                 break;
             };
+            let (k, value, rest) = match k.split_once('=') {
+                Some((key, value)) => (key, value, tail),
+                None if k == "defaults-file" || KEYS.contains(&k) => {
+                    let [value, rest @ ..] = tail else {
+                        return Err("missing connection option value".into());
+                    };
+                    (k, value.as_str(), rest)
+                }
+                None => break,
+            };
             if k == "defaults-file" {
-                if defaults.replace(value).is_some() || value.starts_with("--") {
+                if value.is_empty() || defaults.replace(value).is_some() || value.starts_with("--")
+                {
                     return Err("invalid --defaults-file".into());
                 }
             } else if KEYS.contains(&k) {
@@ -147,12 +163,19 @@ impl Connection {
                 (Some(c), Some(k)) => Some((path(c)?, path(k)?)),
                 _ => return Err("provide both --ssl-cert and --ssl-key".into()),
             };
+            let mode = opts.remove("ssl-mode");
+            if mode
+                .as_ref()
+                .is_some_and(|m| !m.eq_ignore_ascii_case("VERIFY_IDENTITY"))
+            {
+                return Err("only --ssl-mode=VERIFY_IDENTITY is supported".into());
+            }
             let tls = match opts.remove("ssl-ca") {
                 Some(ca) => Some(Tls {
                     ca: path(ca)?,
                     identity,
                 }),
-                None if host == "127.0.0.1" && identity.is_none() => None,
+                None if host == "127.0.0.1" && identity.is_none() && mode.is_none() => None,
                 None => return Err("verified TCP requires --ssl-ca".into()),
             };
             Endpoint::Tcp { host, port, tls }
