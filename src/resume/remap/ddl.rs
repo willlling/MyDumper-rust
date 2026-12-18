@@ -2,7 +2,7 @@
 //! every accepted table body, including string literals and comments.
 use myloader_rs::identifier;
 
-pub(super) fn database(sql: &str, source: &str, target: &str) -> Option<String> {
+pub(in crate::resume) fn database(sql: &str, source: &str, target: &str) -> Option<String> {
     let options = sql.strip_prefix(&format!("CREATE DATABASE `{source}` "))?;
     let rest = options.strip_prefix("/*!40100 DEFAULT CHARACTER SET utf8mb4")?;
     let (collation, tail) = rest.split_once(" */")?;
@@ -149,7 +149,7 @@ fn index(line: &str) -> Option<()> {
     Some(())
 }
 
-pub(super) fn table(sql: &str, name: &str) -> Option<()> {
+pub(in crate::resume) fn table(sql: &str, name: &str) -> Option<()> {
     let (body, options) = sql
         .strip_prefix(&format!("CREATE TABLE `{name}` (\n  "))?
         .split_once("\n) ENGINE=InnoDB ")?;
