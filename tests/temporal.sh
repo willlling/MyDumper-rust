@@ -96,9 +96,30 @@ temporal_test() {
             spatial) ddl="(d POINT)" ;;
         esac
         temporal_sql "$source_port" "SET sql_mode='ALLOW_INVALID_DATES'; CREATE TABLE moments.bad $ddl"
+        if [[ $fault == spatial ]]; then
+            # Plain POINT is supported. Round-trip it alongside the temporal tables
+            # before testing an unsupported declaration on an empty table.
+            temporal_sql "$source_port" 'INSERT INTO moments.bad VALUES (POINT(123.25,-37.5))'
+            dir=$work/valid-point
+            temporal_dump "$dir" "$source_port"
+            "$loader" "$dir" --execute --port "$target_port" --login-path ci
+            for p in "$source_port" "$target_port"; do
+                temporal_sql "$p" 'SHOW CREATE TABLE moments.bad;
+                    SELECT HEX(d), ST_SRID(d), ST_X(d), ST_Y(d) FROM moments.bad' > "$work/point-$p"
+            done
+            grep -Fq $'\t0\t123.25\t-37.5' "$work/point-$source_port"
+            diff -u "$work/point-$source_port" "$work/point-$target_port"
+            echo "POINT comparison passed for DDL, bytes, SRID 0 and coordinates"
+            temporal_sql "$target_port" 'DROP DATABASE moments'
+            temporal_sql "$source_port" 'DROP TABLE moments.bad; CREATE TABLE moments.bad (d POINT SRID 3857)'
+        fi
         dir=$work/rejected-$fault
         if temporal_dump "$dir" "$source_port" 2>"$work/error"; then return 1; fi
-        grep -E 'invalid temporal|unsupported type' "$work/error"
+        if [[ $fault == spatial ]]; then
+            grep -F 'unsupported spatial declaration or SRID' "$work/error"
+        else
+            grep -E 'invalid temporal|unsupported type' "$work/error"
+        fi
         [[ -f $dir/dump.partial && ! -f $dir/mydumper-rs.manifest ]]
         expected_error=dump.partial
         expect_failure "$loader" "$dir" --dry-run

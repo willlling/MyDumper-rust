@@ -93,6 +93,14 @@ Text and binary values use hex literals. Other types (including spatial),
 other text charsets and unsupported EXTRA attributes
 fail the export.
 
+### Spatial columns in trusted native snapshots
+
+The exception to the spatial restriction above is the [MySQL 8 native
+spatial subset](docs/spatial.md). It preserves the complete geometry bytes,
+SRIDs 0 and 4326, nullable values and spatial indexes. Use ordinary,
+batch or resumable restore to an empty instance. Database remapping and
+custom spatial reference systems are unsupported.
+
 ### Moving temporal data between time zones
 
 Use the same native commands and a fresh directory. File names and manifest

@@ -26,6 +26,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 mod guard;
 #[path = "mydumper-rs/temporal.rs"]
 mod temporal;
+use myloader_rs::spatial::Spatial;
 use temporal::{Temporal, UTC};
 
 #[path = "mydumper-rs/charset.rs"]
@@ -41,6 +42,7 @@ fn source<T>(result: mysql::Result<T>) -> Result<T> {
 #[derive(Clone, Copy)]
 enum Column {
     Native(Native),
+    Spatial(Spatial),
     Numeric,
     Bytes,
     Text,
@@ -260,6 +262,15 @@ impl Dump<'_> {
                 "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => {
                     checks.add(&name, charset.as_deref().ok_or("missing text charset")?)?;
                     Column::Text
+                }
+                kind if Spatial::recognized(kind) => {
+                    let prefix = format!("  `{name}` ");
+                    let field = ddl
+                        .lines()
+                        .find_map(|line| line.strip_prefix(&prefix))
+                        .and_then(Spatial::parse)
+                        .ok_or("unsupported spatial declaration or SRID")?;
+                    Column::Spatial(field)
                 }
                 _ => return Err(format!("unsupported type or charset in {t}").into()),
             });
@@ -693,6 +704,12 @@ fn literal(out: &mut impl Write, value: &Value, column: Column) -> Result<()> {
                 return Err("invalid temporal value".into());
             }
             write!(out, "'{text}'")?;
+        }
+        (Column::Spatial(field), Value::Bytes(bytes)) => {
+            if !field.valid(bytes) {
+                return Err("invalid spatial wire value or unsupported SRID".into());
+            }
+            write!(out, "X'{}'", hex::encode(bytes))?
         }
         (Column::Text | Column::Bytes, Value::Bytes(bytes)) => {
             write!(out, "X'{}'", hex::encode(bytes))?
