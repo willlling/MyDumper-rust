@@ -1,5 +1,7 @@
 # MyDumper-rust
 
+[简体中文](./README.zh-CN.md) | **English**
+
 `myloader-rs` is an independent Rust loader for a small subset of
 MyDumper directory backups. The filename conventions and phase ordering come
 from the [MyDumper project's Restore Stages documentation](https://mydumper.github.io/mydumper/docs/html/restore_stages.html).
