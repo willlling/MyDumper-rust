@@ -1,4 +1,4 @@
-//! Compare the committed prefix with one text-protocol scan per table.
+//! Compare the committed prefix with one scan per table.
 //! Both multisets must be fixed before the fresh verification salt is drawn.
 use super::{sql, Backup, Layout, Result};
 use mysql::{prelude::Queryable, Conn, Value};
@@ -88,14 +88,17 @@ pub(super) fn table(
     for name in &layout.json {
         myloader_rs::native::check_json(c, backup.db, table, name)?;
     }
+    let source = format!("`{}`.`{table}`", backup.db);
     let salt: Vec<u8> =
         sql(c.query_first("SELECT RANDOM_BYTES(32)"))?.ok_or("missing verification salt")?;
+    let from = source;
+    let source = format!("{from} LIMIT 0");
     let seed = Sha256::new_with_prefix(salt);
-    // The native exporter excludes invisible and generated columns. Check the
+    // SELECT * would omit invisible inputs and include derived values. Check the
     // complete ordered column list against every INSERT, even for keyless rows.
     // Compare stored bytes, including non-UTF-8 text, against native hex.
     sql(c.query_drop("SET character_set_results=binary"))?;
-    let rows = sql(c.query_iter(format!("SELECT * FROM `{}`.`{table}`", backup.db)))?;
+    let rows = sql(c.query_iter(format!("SELECT {} FROM {source}", layout.writable)))?;
     let columns = rows
         .columns()
         .as_ref()
@@ -103,15 +106,26 @@ pub(super) fn table(
         .map(|col| col.name_str().into_owned())
         .collect::<Vec<_>>()
         .join("`,`");
-    let prefix = format!("INSERT INTO `{table}` (`{columns}`) VALUES (");
+    drop(rows);
+    if layout.prefix != format!("INSERT INTO `{table}` (`{columns}`) VALUES (") {
+        return Err("invalid committed INSERT or column order".into());
+    }
+    let rows = sql(layout.projection.rows(c, "", &from))?;
     let mut actual = Bag::default();
     for result in rows {
         let mut row = seed.clone();
-        for value in sql(result)?.unwrap() {
+        for (i, value) in sql(result)?.unwrap().into_iter().enumerate() {
             match value {
                 Value::NULL => field(&mut row, None),
                 Value::Bytes(bytes) => field(&mut row, Some(&bytes)),
-                _ => return Err("unexpected target value".into()),
+                other => {
+                    let token = layout
+                        .projection
+                        .kind(i)
+                        .and_then(|ty| ty.token(&other))
+                        .ok_or("unexpected target value")?;
+                    field(&mut row, Some(token.as_bytes()));
+                }
             }
         }
         actual.add(row)?;
@@ -122,7 +136,7 @@ pub(super) fn table(
     for &(index, n) in chunks {
         let name = backup.chunks[index];
         let count = backup.rows(index, &layout, |line| {
-            expected.add(native_row(&seed, line, &prefix)?)
+            expected.add(native_row(&seed, line, &layout.prefix)?)
         })?;
         if count != n {
             return Err(format!("ledger row count mismatch: {name}"));

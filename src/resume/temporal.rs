@@ -129,16 +129,19 @@ enum Column<'a> {
 }
 
 pub(super) struct Layout<'a> {
-    prefix: String,
+    pub prefix: String,
+    pub projection: myloader_rs::native::Projection,
     fields: Vec<Column<'a>>,
     pub temporal: bool,
     pub json: Vec<&'a str>,
     pub typed: bool,
+    pub writable: String,
 }
 
 impl<'a> Layout<'a> {
     pub fn parse(table: &str, ddl: &'a str) -> Option<Self> {
         let mut fields = Vec::new();
+        let mut projection = myloader_rs::native::Projection::default();
         let mut names = Vec::new();
         let mut json = Vec::new();
         for column in ddl.lines().filter_map(|line| line.strip_prefix("  `")) {
@@ -150,14 +153,16 @@ impl<'a> Layout<'a> {
             let (ty, tail) = spec.split_once(' ').unwrap_or((spec, ""));
             let ty = ty.trim_end_matches(',');
             let kind = ty.split('(').next()?;
-            if matches!(kind, "bit" | "json" | "year") {
-                let field = Native::parse(ty)?;
+            if Native::recognized(kind) {
+                let field = Native::parse(spec)?;
                 if field == Native::Json {
                     json.push(name);
                 }
+                projection.push(name, Some(field));
                 fields.push(Column::Native(field));
                 continue;
             }
+            projection.push(name, None);
             fields.push(
                 if matches!(kind, "date" | "datetime" | "time" | "timestamp") {
                     let precision = match ty.strip_prefix(kind)?.as_bytes() {
@@ -183,9 +188,11 @@ impl<'a> Layout<'a> {
         Some(Self {
             prefix: format!("INSERT INTO `{table}` ({}) VALUES (", names.join(",")),
             fields,
+            projection,
             temporal,
             json,
             typed,
+            writable: names.join(","),
         })
     }
 
