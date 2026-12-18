@@ -97,12 +97,17 @@ def exercise(work, port, password):
     print("Query guard and restore passed")
 
 
-def main(work):
+def credentials(work):
     os.environ.update(HOME=str(work), MYSQL_TEST_LOGIN_FILE=str(work / ".mylogin.cnf"))
     os.environ.pop("MYSQL_PWD", None)
     password = secrets.token_hex(24)
     sp.run(["mysql_config_editor", "set", "--login-path=guard", "--user=root", "--password"],
            input=password + "\n", text=True, start_new_session=True, check=True)
+    return password
+
+
+def main(work, run=exercise):
+    password = credentials(work)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -127,7 +132,7 @@ def main(work):
                 directory, version = info.decode().strip().split("\t")
                 assert data.samefile(directory) and version.startswith("8.")
                 print("MySQL", version, flush=True)
-                exercise(work, port, password)
+                run(work, port, password)
                 return
             time.sleep(.1)
         raise TimeoutError("server startup")

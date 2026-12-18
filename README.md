@@ -145,6 +145,9 @@ cargo run --locked --bin mydumper-rs -- parallel-backup --database shop --port 3
 To check for long statements across the instance before requesting the lock,
 append [`--long-query-guard 30` and optionally `--long-query-wait 10`](docs/query-guard.md).
 This requires a direct global PROCESS grant.
+The guard leaves queries running unless you explicitly authorize
+[one dedicated, registered read](docs/query-guard.md#cancel-one-registered-read)
+with `--kill-long-queries TICKET`. Review the connection reuse race before opting in.
 
 Only use this on a standalone MySQL 8 instance where you can pause writes
 **across all databases**. The account also needs RELOAD or the applicable

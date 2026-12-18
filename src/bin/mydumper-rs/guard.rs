@@ -2,11 +2,15 @@ use super::{
     bounded, source, thread, Conn, Duration, Instant, OptsBuilder, Queryable, Result, LOCK_BUDGET,
 };
 
-const USAGE: &str =
-    "append --long-query-guard SECONDS (1..86400) [--long-query-wait SECONDS (0..300)]";
+#[path = "cancel.rs"]
+mod cancel;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) const USAGE: &str =
+    "append --long-query-guard SECONDS (1..86400) [--long-query-wait SECONDS (0..300)] [--kill-long-queries TICKET (requires positive wait, see docs/query-guard.md)]";
+
+#[derive(Debug, PartialEq)]
 pub(super) struct Guard {
+    ticket: Option<cancel::Ticket>,
     age: u32,
     wait: Duration,
 }
@@ -32,21 +36,31 @@ impl Guard {
             return Err(USAGE.into());
         }
         let age = seconds(n, 1, 86400)?;
+        let (rest, ticket) = match rest {
+            [prefix @ .., flag, value] if flag == "--kill-long-queries" => {
+                (prefix, Some(cancel::Ticket::parse(value)?))
+            }
+            _ => (rest, None),
+        };
         let wait = match rest {
             [] => 0,
             [flag, n] if flag == "--long-query-wait" => seconds(n, 0, 300)?,
             _ => return Err(USAGE.into()),
         };
+        if ticket.is_some() && wait == 0 {
+            return Err(USAGE.into());
+        }
         Ok((
             prefix,
             Some(Self {
+                ticket,
                 age,
                 wait: Duration::from_secs(wait.into()),
             }),
         ))
     }
 
-    pub(super) fn check(self, opts: OptsBuilder) -> Result<()> {
+    pub(super) fn check(&self, opts: OptsBuilder, db: &str) -> Result<()> {
         let mut observer = source(Conn::new(bounded(opts, LOCK_BUDGET)))?;
         // Even an account without PROCESS can query PROCESSLIST. Require an
         // exact, unambiguous direct grant before accepting an empty sample.
@@ -61,6 +75,9 @@ impl Guard {
             return Err("long query guard requires direct global PROCESS privilege".into());
         }
         let deadline = Instant::now() + self.wait;
+        if let Some(ticket) = &self.ticket {
+            ticket.cancel(&mut observer, db, self.age, deadline)?;
+        }
         loop {
             // One aggregate row only. Never fetch INFO or session identities.
             let sample: Option<(u64, u64)> = source(observer.query_first(format!(
@@ -81,6 +98,9 @@ impl Guard {
             }
             if remaining.is_zero() {
                 return Err("long query guard detected active statements".into());
+            }
+            if self.ticket.is_some() {
+                return Err("active statements after cancellation".into());
             }
             thread::sleep(remaining.min(Duration::from_millis(250)));
             if Instant::now() >= deadline {
@@ -107,6 +127,7 @@ mod tests {
             (
                 base.into(),
                 Some(Guard {
+                    ticket: None,
                     age: 1,
                     wait: Duration::ZERO
                 })
@@ -117,6 +138,7 @@ mod tests {
                 .unwrap()
                 .1,
             Some(Guard {
+                ticket: None,
                 age: 86400,
                 wait: Duration::from_secs(300)
             })
