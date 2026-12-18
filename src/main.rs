@@ -46,7 +46,7 @@ impl Target {
     }
 
     fn check_empty(&self) -> Result<(), String> {
-        const QUERY: &str = "--execute=SELECT COUNT(*) FROM information_schema.schemata \
+        const QUERY: &str = "--execute=SELECT COUNT(*) /*!80030 + @@SESSION.sql_generate_invisible_primary_key */ FROM information_schema.schemata \
             WHERE schema_name NOT IN ('mysql','sys','information_schema','performance_schema')";
         let mut child = self
             .client()
@@ -68,7 +68,7 @@ impl Target {
             ));
         }
         if bytes != b"0\n" && bytes != b"0\r\n" {
-            return Err("refusing restore: instance has visible user databases or unexpected preflight output".into());
+            return Err("refusing restore: instance has visible user databases or automatic invisible keys enabled or unexpected preflight output".into());
         }
         Ok(())
     }

@@ -8,7 +8,16 @@ use std::{
 };
 
 const DEFAULTS: &str = "SET SESSION explicit_defaults_for_timestamp=1;\n";
-pub type Columns = BTreeMap<String, Column>;
+#[derive(Default)]
+pub struct Columns {
+    pub writable: Option<String>,
+    pub typed: BTreeMap<String, Column>,
+}
+impl Columns {
+    pub fn is_empty(&self) -> bool {
+        self.writable.is_none() && self.typed.is_empty()
+    }
+}
 
 pub enum Column {
     Temporal(Field),
@@ -16,7 +25,10 @@ pub enum Column {
 }
 
 pub fn needs_utc(columns: &Columns) -> bool {
-    columns.values().any(|f| matches!(f, Column::Temporal(_)))
+    columns
+        .typed
+        .values()
+        .any(|f| matches!(f, Column::Temporal(_)))
 }
 
 pub struct Field {
@@ -42,7 +54,11 @@ pub fn schema(reader: impl Read, table: &str) -> io::Result<Columns> {
     let ddl = ddl
         .strip_prefix(&format!("CREATE TABLE `{table}` (\n"))
         .ok_or_else(invalid)?;
-    let mut columns = Columns::new();
+    let layout = myloader_rs::derived::projection(ddl).ok_or_else(invalid)?;
+    let mut columns = Columns {
+        writable: layout.special.then(|| layout.list()),
+        ..Default::default()
+    };
     for line in ddl.lines() {
         let Some(def) = line.strip_prefix("  `") else {
             continue;
@@ -54,7 +70,7 @@ pub fn schema(reader: impl Read, table: &str) -> io::Result<Columns> {
         if Native::recognized(kind) {
             let native = Native::parse(rest).ok_or_else(invalid)?;
             let field = Column::Native(native);
-            if columns.insert(name.to_owned(), field).is_some() {
+            if columns.typed.insert(name.to_owned(), field).is_some() {
                 return Err(invalid());
             }
             continue;
@@ -73,6 +89,7 @@ pub fn schema(reader: impl Read, table: &str) -> io::Result<Columns> {
         };
         if !field.valid_options(options)
             || columns
+                .typed
                 .insert(name.to_owned(), Column::Temporal(field))
                 .is_some()
         {
@@ -88,6 +105,7 @@ pub fn schema(reader: impl Read, table: &str) -> io::Result<Columns> {
 impl Field {
     fn valid_options(&self, options: &str) -> bool {
         let options = options.split(" COMMENT ").next().unwrap();
+        let options = options.strip_suffix(" INVISIBLE").unwrap_or(options);
         let options = options
             .strip_prefix("NOT NULL")
             .or_else(|| options.strip_prefix("NULL"))

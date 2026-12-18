@@ -25,3 +25,10 @@ jobs:
             -v "$PWD/target/debug/myloader-rs:/tmp/restore/target/debug/myloader-rs:ro" \
             -v "$PWD/target/debug/mydumper-rs:/tmp/restore/target/debug/mydumper-rs:ro" \
             restore-faults python3 -Bu tests/native_types.py
+      - name: Verify generated and invisible columns across modes on two private MySQL servers
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/tests:/tmp/restore/tests:ro" \
+            -v "$PWD/target/debug/myloader-rs:/tmp/restore/target/debug/myloader-rs:ro" \
+            -v "$PWD/target/debug/mydumper-rs:/tmp/restore/target/debug/mydumper-rs:ro" \
+            restore-faults python3 -Bu tests/derived.py

@@ -93,7 +93,7 @@ impl<'a> Batch<'a> {
         let table = table_name(name)?;
         let columns = match schemas.get(&(db, table)) {
             Some(schema) => read_schema(dir, schema, table)?,
-            None => Columns::new(),
+            None => Columns::default(),
         };
         let result = target
             .client()
@@ -192,6 +192,10 @@ fn invalid() -> io::Error {
 fn parse<'a>(line: &'a str, start: &str, typed: &Columns) -> Option<(&'a str, &'a str)> {
     let sql = line.strip_suffix(";\n")?;
     let (columns, tuple) = sql.strip_prefix(start)?.split_once(") VALUES ")?;
+    if typed.writable.as_ref().is_some_and(|list| list != columns) {
+        return None;
+    }
+    let typed = &typed.typed;
     let mut values = tuple.strip_prefix('(')?.strip_suffix(')')?;
     let mut seen = std::collections::BTreeSet::new();
     for (i, column) in columns.split(',').enumerate() {
@@ -262,7 +266,7 @@ mod tests {
         let bytes = Batch {
             table: "t",
             limit,
-            columns: Columns::new(),
+            columns: Columns::default(),
         }
         .copy(sql.as_bytes(), &mut out)?;
         assert_eq!(bytes as usize, sql.len());

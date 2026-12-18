@@ -241,7 +241,7 @@ impl<'a> Backup<'a> {
                     .strip_suffix('\n')
                     .ok_or_else(|| format!("invalid native framing: {name}"))?;
                 if size as u64 > MAX_SQL
-                    || !(if layout.typed {
+                    || !(if layout.typed || layout.special {
                         layout.row(line)
                     } else {
                         insert(line, table)
@@ -440,6 +440,12 @@ pub fn restore(
         sql(c.query_first("SELECT VERSION(),@@server_uuid"))?.ok_or("missing server identity")?;
     if !version.starts_with("8.") || uuid.is_empty() {
         return Err("requires MySQL 8".into());
+    }
+    if sql(c.query_first::<u8, _>(
+        "SELECT 0 /*!80030 + @@SESSION.sql_generate_invisible_primary_key */",
+    ))? != Some(0)
+    {
+        return Err("disable automatic invisible keys on the target".into());
     }
     if sql(c.query_first::<u8, _>("SELECT GET_LOCK('myloader-rs.restore',0)"))? != Some(1) {
         return Err("restore lock unavailable".into());

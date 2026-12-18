@@ -9,7 +9,7 @@
 | YEAR | 四位数字，例如 `0000` | 仅允许 0000 或 1901 至 2155，避免短年份或字符串零的转换 |
 | SQL NULL | `NULL` | 独立的空值标记。JSON null 的字节为 `_utf8mb4 X'6e756c6c'` |
 
-表定义沿用 SHOW CREATE TABLE，包括位宽、列可空性、固定默认值及这三类列的默认表达式。表达式由目标 MySQL 执行，依赖环境或时间的默认值仍取决于执行时的会话。生成列、不可见列等原有限制继续生效。只有含 DATE、DATETIME、TIME 或 TIMESTAMP 的表才需要 UTC 指令。
+表定义沿用 SHOW CREATE TABLE，包括位宽、列可空性、固定默认值及这三类列的默认表达式。表达式由目标 MySQL 执行，依赖环境或时间的默认值仍取决于执行时的会话。显式不可见列可以使用这些类型，默认表达式和生成列另有[限制](derived.md)。只有含 DATE、DATETIME、TIME 或 TIMESTAMP 的表才需要 UTC 指令。
 
 ## JSON 保真范围
 
