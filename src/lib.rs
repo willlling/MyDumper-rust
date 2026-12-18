@@ -12,6 +12,9 @@ use std::{
 pub mod native;
 pub mod spatial;
 
+/// Separate inventory and catalog for staged trigger restores.
+pub mod triggers;
+
 pub const MAX_FILES: usize = 100_000;
 const MANIFEST: &str = "mydumper-rs.manifest";
 const NATIVE: &str = ".native.sql";
@@ -26,6 +29,7 @@ enum Step {
     Data(String, String, u64),
 }
 
+#[derive(Default)]
 pub struct Plan {
     files: BTreeMap<Step, String>,
     metadata: bool,

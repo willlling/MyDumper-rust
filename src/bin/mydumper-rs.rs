@@ -83,6 +83,7 @@ mod snapshot;
 use snapshot::Snapshot;
 
 struct Dump<'a> {
+    triggers: bool,
     guard: Option<guard::Guard>,
     dir: &'a Path,
     db: &'a str,
@@ -97,6 +98,11 @@ struct Dump<'a> {
 
 impl Dump<'_> {
     fn create(&self, stem: &str) -> Result<BufWriter<Stream<File>>> {
+        let stem = if self.triggers {
+            format!("{stem}.trg")
+        } else {
+            stem.to_owned()
+        };
         if self.written.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
             return Err("too many SQL files".into());
         }
@@ -446,11 +452,11 @@ impl Dump<'_> {
             }
         }
         let unsupported:Option<u8>=source(c.exec_first("SELECT
-            EXISTS(SELECT 1 FROM information_schema.triggers WHERE BINARY trigger_schema=?) OR
+            (?=0 AND EXISTS(SELECT 1 FROM information_schema.triggers WHERE BINARY trigger_schema=?)) OR
             EXISTS(SELECT 1 FROM information_schema.routines WHERE BINARY routine_schema=?) OR
             EXISTS(SELECT 1 FROM information_schema.events WHERE BINARY event_schema=?) OR
             (?=0 AND (EXISTS(SELECT 1 FROM information_schema.referential_constraints WHERE BINARY constraint_schema=?)
-            OR EXISTS(SELECT 1 FROM information_schema.key_column_usage WHERE BINARY table_schema=? AND referenced_table_name IS NOT NULL)))",(db,db,db,self.foreign as u8,db,db)))?;
+            OR EXISTS(SELECT 1 FROM information_schema.key_column_usage WHERE BINARY table_schema=? AND referenced_table_name IS NOT NULL)))",(self.triggers as u8,db,db,db,self.foreign as u8,db,db)))?;
         if unsupported != Some(0) {
             return Err("unsupported trigger, routine, event or foreign key".into());
         }
@@ -507,6 +513,10 @@ impl Dump<'_> {
         } else {
             synchronize(opts, &mut readers, capture)?
         };
+        let triggers = self
+            .triggers
+            .then(|| myloader_rs::triggers::capture(&mut readers[0], self.db))
+            .transpose()?;
         let tables = self.catalog(&mut readers[0])?;
         let counts = if split {
             tables
@@ -539,6 +549,10 @@ impl Dump<'_> {
         drop(readers);
         for (name, count) in tables.iter().zip(counts) {
             println!("{name}: {count} rows");
+        }
+        if let Some(triggers) = triggers {
+            triggers.seal(self.dir, self.written.load(Ordering::Relaxed))?;
+            return Ok(());
         }
         Plan::seal_snapshot(
             self.dir,
@@ -756,7 +770,8 @@ fn run(args: &[String]) -> Result<()> {
         .ok()
         .filter(|&n| n > 0)
         .ok_or("invalid rows per file")?;
-    let (extra, guard) = guard::Guard::parse(extra)?;
+    let triggers = extra == ["--triggers"];
+    let (extra, guard) = guard::Guard::parse(if triggers { &[] } else { extra })?;
     let (compression, extra) = match extra {
         [flag, mode, rest @ ..] if flag == "--compress" => {
             let compression = match mode.as_str() {
@@ -792,6 +807,7 @@ fn run(args: &[String]) -> Result<()> {
         opts
     };
     Dump {
+        triggers,
         guard,
         dir,
         db,
