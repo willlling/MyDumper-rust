@@ -9,6 +9,8 @@ use std::{
     path::Path,
 };
 
+#[path = "locked_files.rs"]
+pub mod locked;
 pub mod native;
 pub mod spatial;
 
@@ -106,14 +108,24 @@ impl Plan {
         metadata: Option<&str>,
     ) -> io::Result<()> {
         let plan = Self::inventory(dir, true).map_err(io::Error::other)?;
-        if !plan.native
-            || plan.files.len() != written
-            || (expected.is_none() && plan.metadata != metadata.is_some())
+        plan.publish_inventory(dir, written, expected, metadata)
+    }
+
+    fn publish_inventory(
+        &self,
+        dir: &Path,
+        written: usize,
+        expected: Option<&[u8]>,
+        metadata: Option<&str>,
+    ) -> io::Result<()> {
+        if !self.native
+            || self.files.len() != written
+            || (expected.is_none() && self.metadata != metadata.is_some())
         {
             return Err(io::Error::other("unexpected output inventory"));
         }
-        plan.validate_streams(dir)?;
-        let bytes = plan.manifest(dir, metadata)?;
+        self.validate_streams(dir)?;
+        let bytes = self.manifest(dir, metadata)?;
         if expected.is_some_and(|target| target != bytes) {
             return Err(io::Error::other(
                 "reconstructed manifest or SHA-256 mismatch",
@@ -165,18 +177,23 @@ impl Plan {
         let mut plan = Self::inventory(dir, false)?;
         plan.require_mode(foreign, views)?;
         if plan.native {
-            let expected = plan.manifest(dir, None).map_err(|e| e.to_string())?;
-            let mut actual = Vec::new();
-            fs::File::open(dir.join(MANIFEST))
-                .and_then(|f| f.take(expected.len() as u64 + 1).read_to_end(&mut actual))
-                .map_err(|e| format!("missing or unreadable native manifest: {e}"))?;
-            if actual != expected {
-                return Err("native manifest or SHA-256 mismatch".into());
-            }
-            plan.verified = Some(expected);
+            plan.verify_native(dir)?;
         }
         plan.validate_streams(dir).map_err(|e| e.to_string())?;
         Ok(plan)
+    }
+
+    fn verify_native(&mut self, dir: &Path) -> Result<(), String> {
+        let expected = self.manifest(dir, None).map_err(|e| e.to_string())?;
+        let mut actual = Vec::new();
+        fs::File::open(dir.join(MANIFEST))
+            .and_then(|f| f.take(expected.len() as u64 + 1).read_to_end(&mut actual))
+            .map_err(|e| format!("missing or unreadable native manifest: {e}"))?;
+        if actual != expected {
+            return Err("native manifest or SHA-256 mismatch".into());
+        }
+        self.verified = Some(expected);
+        Ok(())
     }
 
     fn validate_streams(&self, dir: &Path) -> io::Result<()> {
@@ -237,6 +254,10 @@ impl Plan {
     }
 
     fn inventory(dir: &Path, sealing: bool) -> Result<Self, String> {
+        Self::inventory_mode(dir, sealing, false)
+    }
+
+    fn inventory_mode(dir: &Path, sealing: bool, locked: bool) -> Result<Self, String> {
         let mut files = BTreeMap::new();
         let mut native = false;
         let mut metadata = false;
@@ -280,6 +301,15 @@ impl Plan {
             {
                 return Err("mixed foreign key and ordinary files".into());
             }
+            let stem = if locked {
+                Some(
+                    sql_name(&name)
+                        .strip_suffix(locked::SUFFIX)
+                        .ok_or("expected only locked files")?,
+                )
+            } else {
+                stem
+            };
             let step = stem
                 .map_or_else(|| parse(&name), |s| parse(&format!("{s}.native.sql")))
                 .ok_or_else(|| format!("unsupported or invalid file: {name:?}"))?;
