@@ -237,6 +237,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if matches!(args,[s] if s=="--help" || s=="-h") {
         println!("{}", help());
+        println!("Serial trigger backups require DIRECTORY [--dry-run | --execute CONNECTION] --triggers.");
         return Ok(());
     }
     let views = args.iter().any(|s| s == "--views");
@@ -259,6 +260,9 @@ fn run(args: &[String]) -> Result<(), String> {
         .any(|s| matches!(s.as_str(), "-B" | "--target-database"))
     {
         return resume::remap::run(args);
+    }
+    if args.iter().any(|s| s == "--triggers") {
+        return resume::triggers::run(args);
     }
     let Some((dir, opts)) = args.split_first() else {
         return Err(help());

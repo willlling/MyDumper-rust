@@ -16,6 +16,10 @@ examples below use the original local defaults.
 
 ## Export one database with mydumper-rs
 
+For [same-schema integer row triggers](docs/triggers.md), use
+`--triggers` on both sides. This serial mode restores historical rows
+before creating the triggers and requires the original definer account.
+
 Use a trusted, isolated MySQL 8 source on loopback TCP (no TLS) and a new
 output directory under a private, writable parent. Supply MYDUMPER_USER
 and MYDUMPER_PASSWORD through the environment, e.g. in Bash with tracing

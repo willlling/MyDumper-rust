@@ -3,7 +3,8 @@ use super::{source, Conn, Queryable, Result};
 pub(super) const HELP: &str = "Single reader: append [--no-locks | --backup-lock] after optional compression instead of parallel options.
   --no-locks     Use one consistent snapshot without a global read or instance lock.
   --backup-lock  Hold LOCK INSTANCE FOR BACKUP during that snapshot (requires BACKUP_ADMIN).
-Both allow concurrent DML. Pause DDL and grant changes. See docs/snapshot.md for required grants.";
+Both allow concurrent DML. Pause DDL and grant changes. See docs/snapshot.md for required grants.
+For serial row triggers append --triggers immediately after --rows-per-file N.";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Snapshot {
@@ -40,11 +41,13 @@ impl Snapshot {
             let grants: Option<u64> = source(c.query_first(
                 "SELECT COUNT(DISTINCT privilege_type)
                  FROM information_schema.user_privileges
-                 WHERE REPLACE(grantee, CHAR(39), '')=CURRENT_USER()
+                 WHERE BINARY grantee=CONCAT(CHAR(39),
+                   REPLACE(CURRENT_USER(),'@',CONCAT(CHAR(39),'@',CHAR(39))),CHAR(39))
+                 AND @@partial_revokes=0
                  AND privilege_type IN ('SELECT','TRIGGER','EVENT')",
             ))?;
             if grants != Some(3) {
-                return Err("requires direct global SELECT, TRIGGER and EVENT privileges".into());
+                return Err("requires direct global SELECT, TRIGGER and EVENT privileges without partial revokes".into());
             }
             return Ok(());
         }
