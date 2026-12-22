@@ -12,6 +12,7 @@ use std::{
 
 pub mod append;
 pub mod remap;
+pub mod swap;
 mod temporal;
 pub mod triggers;
 mod verify;

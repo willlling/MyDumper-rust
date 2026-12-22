@@ -1,6 +1,6 @@
 //! Fresh database restore. Share the verified native reader with resume,
 //! never its ledger or its ability to continue a partial restore.
-mod ddl;
+pub(super) mod ddl;
 use super::{Backup, Layout, Plan, Result, EXPLICIT, MODE, UTC};
 use mysql::{prelude::Queryable, Conn, OptsBuilder, TxOpts};
 use std::{collections::BTreeMap, env, path::Path};

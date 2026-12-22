@@ -14,6 +14,9 @@ See [Connection options](docs/connections.md) for `--ssl-mode=VERIFY_IDENTITY`,
 explicit CA bundles, client certificates, Unix sockets and private files. The
 examples below use the original local defaults.
 
+For an exclusive socket-only instance, [replace named InnoDB tables](docs/swap.md)
+with `--replace-tables`. Each original remains under a required new name.
+
 ## Export one database with mydumper-rs
 
 For [same-schema integer row triggers](docs/triggers.md), use
