@@ -1,6 +1,7 @@
-//! A separate, opt-in inventory. Ordinary/v1 readers cannot parse even a
-//! single .trg.native.sql file if the trigger metadata is lost.
+//! Staged archives always carry explicit SQL suffixes. Ordinary readers
+//! cannot mistake one for a table-only dump if the catalogs disappear.
 use super::{database, identifier, parse, Plan, Step, MAX_FILES};
+use crate::{compression, foreign::ForeignKeys, sql_name, views::Views};
 use mysql::{prelude::Queryable, Conn};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -92,12 +93,12 @@ fn access(c: &mut Conn, target: bool) -> Result<String> {
     Ok(who)
 }
 
-pub fn capture(c: &mut Conn, db: &str) -> Result<Triggers> {
+pub fn capture(c: &mut Conn, db: &str, objects: bool) -> Result<Triggers> {
     let who = access(c, false)?;
-    read_catalog(c, db, &who)
+    read_catalog(c, db, &who, objects)
 }
 
-fn read_catalog(c: &mut Conn, db: &str, who: &str) -> Result<Triggers> {
+fn read_catalog(c: &mut Conn, db: &str, who: &str, objects: bool) -> Result<Triggers> {
     let rows = sql(c.exec_iter(
         "SELECT event_object_table,event_manipulation,action_order,trigger_name,action_statement,
          definer,sql_mode,character_set_client,collation_connection,database_collation,
@@ -155,7 +156,7 @@ fn read_catalog(c: &mut Conn, db: &str, who: &str) -> Result<Triggers> {
         schema: db.into(),
         entries,
     };
-    set.validate()?;
+    set.validate(objects)?;
     Ok(set)
 }
 
@@ -185,10 +186,10 @@ fn assignment(body: &str, update: bool) -> Result<Vec<String>> {
 }
 
 impl Triggers {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, objects: bool) -> Result<()> {
         if !database(&self.schema)
             || self.schema.eq_ignore_ascii_case("_myloader_rs_v1")
-            || self.entries.is_empty()
+            || (!objects && self.entries.is_empty())
             || self.entries.len() > MAX
         {
             return Err("requires 1..4096 triggers in one supported database".into());
@@ -231,7 +232,8 @@ impl Triggers {
     }
 
     pub fn preflight(&self, c: &mut Conn) -> Result<()> {
-        if access(c, true)? != self.entries[0].definer {
+        let user = access(c, true)?;
+        if self.entries.first().is_some_and(|t| t.definer != user) {
             return Err("restore requires exact original trigger DEFINER".into());
         }
         for t in &self.entries {
@@ -252,7 +254,13 @@ impl Triggers {
                 return Err("unexpected CREATE TRIGGER warning".into());
             }
         }
-        if read_catalog(c, &self.schema, &self.entries[0].definer)? != *self {
+        if read_catalog(
+            c,
+            &self.schema,
+            self.entries.first().map_or("", |t| &t.definer),
+            true,
+        )? != *self
+        {
             return Err("restored trigger catalog differs".into());
         }
         println!("verified {} triggers", self.entries.len());
@@ -298,10 +306,17 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 // Accept only SHOW CREATE forms whose dependencies we can prove offline.
-fn columns(table: &str, ddl: &str) -> Result<BTreeSet<String>> {
+#[derive(Default)]
+pub(crate) struct Table {
+    pub columns: BTreeMap<String, (String, bool)>,
+    pub unique: Vec<Vec<String>>,
+    pub indexes: Vec<Vec<String>>,
+}
+
+fn columns(table: &str, ddl: &str, objects: bool) -> Result<Table> {
     static COLUMN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"\A  `([a-zA-Z_][a-zA-Z0-9_]{0,63})` (?:tinyint|smallint|mediumint|int|bigint)(?: unsigned)?(?: NOT NULL)?(?: DEFAULT (?:NULL|'-?[0-9]+'))?(?: AUTO_INCREMENT)?\z"
+        r"\A  `([a-zA-Z_][a-zA-Z0-9_]{0,63})` ((?:tinyint|smallint|mediumint|int|bigint)(?: unsigned)?)( NOT NULL)?(?: DEFAULT (?:NULL|'-?[0-9]+'))?(?: AUTO_INCREMENT)?\z"
     ).unwrap()
     });
     static OPTIONS: LazyLock<Regex> = LazyLock::new(|| {
@@ -314,64 +329,126 @@ fn columns(table: &str, ddl: &str) -> Result<BTreeSet<String>> {
         .and_then(|s| s.split_once("\n) "))
         .filter(|(_, tail)| OPTIONS.is_match(tail))
         .ok_or("unsupported trigger table DDL or collation")?;
-    let mut names = BTreeSet::new();
-    let mut primary = false;
+    let mut result = Table::default();
+    let mut indexes = BTreeSet::new();
+    let mut folded = BTreeSet::new();
     for line in body.split(",\n") {
-        if let Some(key) = line
-            .strip_prefix("  PRIMARY KEY (`")
-            .and_then(|s| s.strip_suffix("`)"))
-        {
-            if primary || !names.contains(key) {
-                return Err("invalid primary key".into());
+        if let Some(fields) = COLUMN.captures(line) {
+            if !indexes.is_empty() || !folded.insert(fields[1].to_ascii_lowercase()) {
+                return Err("duplicate or misplaced trigger table column".into());
             }
-            primary = true;
-        } else {
-            let fields = COLUMN
-                .captures(line)
-                .ok_or("trigger mode requires simple integer columns")?;
-            if !names.insert(fields[1].to_owned()) {
-                return Err("duplicate trigger table column".into());
-            }
+            result.columns.insert(
+                fields[1].to_owned(),
+                (fields[2].to_owned(), fields.get(3).is_none()),
+            );
+            continue;
         }
+        let (name, unique, list) = if let Some(list) = line.strip_prefix("  PRIMARY KEY (") {
+            ("PRIMARY", true, list)
+        } else {
+            let unique = line.starts_with("  UNIQUE KEY ");
+            let (name, list) = line
+                .strip_prefix("  UNIQUE KEY `")
+                .or_else(|| line.strip_prefix("  KEY `"))
+                .and_then(|s| s.split_once("` ("))
+                .filter(|(n, _)| objects && identifier(n))
+                .ok_or("unsupported trigger column or index")?;
+            (name, unique, list)
+        };
+        let mut cols = vec![];
+        for part in list.strip_suffix(')').ok_or("invalid index")?.split(',') {
+            let col = part
+                .strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .filter(|s| result.columns.contains_key(*s))
+                .ok_or("unknown index column")?;
+            if cols.iter().any(|c| c == col) {
+                return Err("repeated index column".into());
+            }
+            cols.push(col.to_owned());
+        }
+        if (!objects && cols.len() != 1)
+            || cols.len() > 16
+            || !indexes.insert(name.to_ascii_lowercase())
+        {
+            return Err("invalid trigger table index".into());
+        }
+        if unique {
+            result.unique.push(cols.clone());
+        }
+        result.indexes.push(cols);
     }
-    Ok(names)
+    Ok(result)
+}
+
+const OBJECT_INDEX: &str = "objects.manifest";
+
+pub struct Archive {
+    pub plan: Plan,
+    pub triggers: Triggers,
+    pub staged: Option<(ForeignKeys, Views)>,
 }
 
 impl Triggers {
-    pub fn seal(&self, dir: &Path, written: usize) -> Result<()> {
+    pub fn verify_objects(&self, dir: &Path, c: &mut Conn, written: usize) -> Result<()> {
+        let archive = self.prepare(dir, written, true)?;
+        let (keys, _) = archive.staged.unwrap();
+        keys.verify_catalog(c)?;
+        write(
+            &dir.join(OBJECT_INDEX),
+            archive.plan.verified_manifest().unwrap(),
+        )
+    }
+
+    fn prepare(&self, dir: &Path, written: usize, objects: bool) -> Result<Archive> {
         let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         write(&dir.join(DATA), &data)?;
-        let (plan, actual) = inventory(dir, true)?;
-        if actual != *self || plan.files.len() != written {
+        let archive = inventory(dir, true, objects)?;
+        if archive.triggers != *self || archive.plan.files.len() != written {
             return Err("unexpected trigger output inventory".into());
         }
-        write(&dir.join(INDEX), plan.verified_manifest().unwrap())?;
+        Ok(archive)
+    }
+
+    pub fn seal(&self, dir: &Path, written: usize) -> Result<()> {
+        let archive = self.prepare(dir, written, false)?;
+        write(&dir.join(INDEX), archive.plan.verified_manifest().unwrap())?;
         fs::remove_file(dir.join("dump.partial")).map_err(|e| e.to_string())
     }
 }
 
-pub fn scan(dir: &Path) -> Result<(Plan, Triggers)> {
-    inventory(dir, false)
+pub fn scan(dir: &Path, objects: bool) -> Result<Archive> {
+    inventory(dir, false, objects)
 }
 
-fn inventory(dir: &Path, sealing: bool) -> Result<(Plan, Triggers)> {
+fn inventory(dir: &Path, sealing: bool, objects: bool) -> Result<Archive> {
+    let index_name = if objects { OBJECT_INDEX } else { INDEX };
+    let suffix = if objects {
+        ".objects.native.sql"
+    } else {
+        ".trg.native.sql"
+    };
     let mut files = BTreeMap::new();
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
-            return Err("expected regular trigger backup files".into());
+            return Err("expected regular staged backup files".into());
         }
         let name = entry
             .file_name()
             .into_string()
             .map_err(|_| "invalid filename")?;
-        if name == DATA || name == if sealing { "dump.partial" } else { INDEX } {
+        if name == DATA
+            || (objects && name == "views.json")
+            || name == if sealing { "dump.partial" } else { index_name }
+        {
             continue;
         }
-        let step = name
-            .strip_suffix(".trg.native.sql")
+        let sql = if objects { sql_name(&name) } else { &name };
+        let step = sql
+            .strip_suffix(suffix)
             .and_then(|stem| parse(&format!("{stem}.native.sql")))
-            .ok_or("unexpected file in trigger backup")?;
+            .ok_or("unexpected file in staged backup")?;
         if files.len() >= MAX_FILES || files.insert(step, name).is_some() {
             return Err("duplicate or excessive SQL files".into());
         }
@@ -382,29 +459,46 @@ fn inventory(dir: &Path, sealing: bool) -> Result<(Plan, Triggers)> {
     if serde_json::to_vec(&triggers).map_err(|e| e.to_string())? != data {
         return Err("noncanonical trigger metadata".into());
     }
-    triggers.validate()?;
+    triggers.validate(objects)?;
+    let mut plan = Plan {
+        files,
+        native: true,
+        views: objects,
+        ..Plan::default()
+    };
+    let keys = objects.then(|| ForeignKeys::read(dir, &plan)).transpose()?;
     let db = &triggers.schema;
     let mut tables = BTreeMap::new();
     let mut folded = BTreeSet::new();
     let mut database_seen = false;
     let mut next = BTreeMap::new();
-    for (step, name) in &files {
+    for (step, name) in &plan.files {
         match step {
             Step::Database(d) if d == db => {
                 let expected=format!("{MODE}CREATE DATABASE `{db}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE {COLLATION} */ /*!80016 DEFAULT ENCRYPTION='N' */;\n");
-                if read(&dir.join(name))? != expected.as_bytes() {
+                let mut ddl = Vec::new();
+                compression::input(&dir.join(name))
+                    .and_then(|r| r.take(LIMIT + 1).read_to_end(&mut ddl))
+                    .map_err(|e| e.to_string())?;
+                if ddl != expected.as_bytes() {
                     return Err("unsupported trigger database defaults".into());
                 }
                 database_seen = true;
             }
             Step::Table(d, t) if d == db && folded.insert(t.to_ascii_lowercase()) => {
-                let ddl =
-                    String::from_utf8(read(&dir.join(name))?).map_err(|_| "invalid trigger DDL")?;
-                tables.insert(t, columns(t, &ddl)?);
+                let original;
+                let ddl = if let Some(keys) = &keys {
+                    &keys.schemas[name]
+                } else {
+                    original = String::from_utf8(read(&dir.join(name))?)
+                        .map_err(|_| "invalid trigger DDL")?;
+                    &original
+                };
+                tables.insert(t.clone(), columns(t, ddl, objects)?);
             }
             Step::Data(d, t, n) if d == db && tables.contains_key(t) => {
                 let index = next.entry(t).or_insert(0);
-                if n != index || name != &format!("{db}.{t}.{n:05}.trg.native.sql") {
+                if n != index || sql_name(name) != format!("{db}.{t}.{n:05}{suffix}") {
                     return Err("invalid trigger data sequence".into());
                 }
                 *index += 1;
@@ -418,22 +512,38 @@ fn inventory(dir: &Path, sealing: bool) -> Result<(Plan, Triggers)> {
     for t in &triggers.entries {
         let cols = tables.get(&t.table).ok_or("missing trigger table")?;
         for col in assignment(&t.body, t.event == "UPDATE")? {
-            if !cols.contains(&col) {
+            if !cols.columns.contains_key(&col) {
                 return Err("missing trigger column".into());
             }
         }
     }
-    let mut plan = Plan {
-        files,
-        native: true,
-        ..Plan::default()
+    let staged = if let Some(keys) = keys {
+        keys.validate_tables(&tables)?;
+        let views = Views::read_catalog(dir, &keys, true)?;
+        if let Some(t) = triggers.entries.first() {
+            views.check_definer(&t.definer)?;
+        }
+        Some((keys, views))
+    } else {
+        None
     };
+    let version = if objects { "objects-v1" } else { "triggers-v1" };
     let mut manifest = format!(
-        "mydumper-rs triggers-v1 sha256\n{:x} {} {DATA}\n",
+        "mydumper-rs {version} sha256\n{:x} {} {DATA}\n",
         Sha256::digest(&data),
         data.len()
     )
     .into_bytes();
+    if objects {
+        let data = crate::views::bytes(dir).map_err(|e| e.to_string())?;
+        writeln!(
+            manifest,
+            "{:x} {} views.json",
+            Sha256::digest(&data),
+            data.len()
+        )
+        .unwrap();
+    }
     for name in plan.files.values() {
         let mut digest = Sha256::new();
         let size = File::open(dir.join(name))
@@ -444,15 +554,24 @@ fn inventory(dir: &Path, sealing: bool) -> Result<(Plan, Triggers)> {
         }
         writeln!(manifest, "{:x} {size} {name}", digest.finalize()).unwrap();
     }
-    writeln!(manifest, "complete {}", plan.files.len() + 1).unwrap();
+    writeln!(
+        manifest,
+        "complete {}",
+        plan.files.len() + 1 + usize::from(objects)
+    )
+    .unwrap();
     if manifest.len() as u64 > LIMIT {
-        return Err("trigger manifest exceeds 8 MiB".into());
+        return Err("staged manifest exceeds 8 MiB".into());
     }
-    if !sealing && read(&dir.join(INDEX))? != manifest {
-        return Err("trigger manifest or SHA-256 mismatch".into());
+    if !sealing && read(&dir.join(index_name))? != manifest {
+        return Err("staged manifest or SHA-256 mismatch".into());
     }
     plan.verified = Some(manifest);
-    Ok((plan, triggers))
+    Ok(Archive {
+        plan,
+        triggers,
+        staged,
+    })
 }
 
 #[cfg(test)]
@@ -491,14 +610,14 @@ mod tests {
     #[test]
     fn reject_hidden_ddl_dependencies() {
         let ddl=format!("{MODE}CREATE TABLE `t` (\n  `n` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={COLLATION};\n");
-        assert!(columns("t", &ddl).unwrap().contains("n"));
+        assert!(columns("t", &ddl, false).unwrap().columns.contains_key("n"));
         for spec in [
             "DEFAULT (RAND())",
             "AS (1) STORED",
             "DEFAULT NULL,\n  FOREIGN KEY (`n`) REFERENCES `x` (`n`)",
             "DEFAULT NULL /*!12345 INVISIBLE */",
         ] {
-            assert!(columns("t", &ddl.replace("DEFAULT NULL", spec)).is_err());
+            assert!(columns("t", &ddl.replace("DEFAULT NULL", spec), false).is_err());
         }
     }
 }

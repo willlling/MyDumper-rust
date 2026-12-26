@@ -5,12 +5,44 @@
 `myloader-rs` 是用 Rust 独立实现的加载工具，仅支持一小部分 MyDumper 目录备份。
 文件命名约定和阶段顺序来自 [MyDumper 项目的恢复阶段文档](https://mydumper.github.io/mydumper/docs/html/restore_stages.html)。
 这是非官方实现，仅覆盖 MyLoader 的部分阶段。
-对于可信且已封存的原生备份，可以在已有其他数据库的实例上使用 `-B` [改用新库名恢复](docs/remap.md)。
+## 选择备份和恢复模式
 
-有关启用证书验证的 TCP 连接（可选客户端证书）、Unix 套接字和私有配置文件，请参阅[连接选项](docs/connections.md)。
-以下示例沿用原有的本地默认设置。
+两端应使用匹配版本的 MySQL 8，备份须可信且保持不变。普通恢复需要全新、独占的空实例。每份备份选择一种模式。
+
+| 需求 | 模式和限制 |
+| --- | --- |
+| 同库外键、依赖视图与行触发器共存 | 两端均用 [`--objects`](docs/objects.md)。串行处理整数列 InnoDB 表，支持复合键、循环引用。加载并核验历史行后才安装触发器。 |
+| 单独的分阶段格式 | 两端使用相同的单个选项。[`--foreign-keys`](docs/foreign-keys.md) 处理外键，[`--views`](docs/views.md) 处理投影视图和可选外键，[`--triggers`](docs/triggers.md) 处理行触发器且不支持压缩。 |
+| MyISAM、MEMORY 与 InnoDB 共存 | 冻结 DDL 和授权后使用 [`--lock-tables-ddl-frozen SECONDS`](docs/locked.md) 阻塞写入并串行导出。在空实例上用 `--restore-locked-exclusive` 恢复。排除外键、视图、触发器、例程和事件。 |
+| 受限例程和事件 | 使用独立的 [`mydumper-programs`](docs/programs.md) 完整归档，或仅导出程序并在恢复时核验预先加载的表。需要原定义者，关闭事件调度器和 binlog。排除外键、视图和触发器。 |
+| 加快普通原生恢复 | [`--batch-native`](docs/batch-native.md) 合并相邻插入，每批独立提交。失败后丢弃目标实例。 |
+| 原生 InnoDB 分块续传 | [先用 `--resumable`，再用 `--resume`](#断点恢复原生-innodb-数据分块)，保留同一份回执和独占目标。DDL 无法续传。 |
+| 已有其他库的实例 | [`-B` 改名恢复](docs/remap.md)，使用未占用的新库名。仅限受支持的原生 DDL 和回环 TCP。 |
+| 追加至已有且定义匹配的 InnoDB 表 | [`--append-native`](docs/append.md) 通过回环 TCP 独占目标，所有分块共用一个事务。提交结果未知时切勿重放。 |
+| 替换指定 InnoDB 表 | [`--replace-tables`](docs/swap.md) 要求仅开放私有套接字，显式确认实例身份，并指定未占用的暂存名和原表保留名。切换结果未知时先核实。 |
+
+### 连接和认证
+
+详见[连接选项](docs/connections.md)。TCP 仅允许 `127.0.0.1` 省略 CA。提供 CA 即启用 `--ssl-mode=VERIFY_IDENTITY`，拒绝其他 TLS 模式。
+原生 TLS 只信任显式提供的根证书，服务器证书的 SAN 须匹配。双向认证须同时指定客户端证书和私钥。
+`--socket` 使用绝对路径，不能与主机、端口或 TLS 参数混用。
+
+* 导出读取 `MYDUMPER_USER` 和 `MYDUMPER_PASSWORD`。原生恢复（续传、触发器、组合对象和存储程序）读取 `MYLOADER_USER` 和 `MYLOADER_PASSWORD`。改库名、追加和替换表必须使用目标端环境变量。
+* 普通、批量、外键、视图和锁表备份的恢复使用 Oracle MySQL 8 的 `mysql` 客户端，凭据用 `--login-path NAME` 或私有 `--defaults-file FILE` 二选一。除改库名、追加和替换外，也可用权限为 0600、含用户名和密码的 `[client]` 文件替代环境凭据。源端和目标端分别配置，连接键不能重复。
 
 ## 用 mydumper-rs 导出单个数据库
+
+[组合对象](docs/objects.md)使用各自含连接地址和原定义者账号的私有文件。冻结 DDL 和授权。
+离线阶段校验文件与依赖，添加约束时由 MySQL 检查孤儿行。失败后应丢弃整个目标实例，包括已提交的 DDL 和行。
+
+```sh
+cargo build --locked
+target/debug/mydumper-rs combined --database shop --defaults-file /private/source.cnf --rows-per-file 500 --compress zstd --objects
+target/debug/myloader-rs combined --dry-run --objects
+target/debug/myloader-rs combined --execute --defaults-file /private/target.cnf --objects
+```
+
+以下回环连接示例适用于普通表。
 
 通过本机回环 TCP（不使用 TLS）连接可信、隔离的 MySQL 8 源实例，在私有且可写的父目录下指定全新的输出目录。
 通过环境变量提供 MYDUMPER_USER 和 MYDUMPER_PASSWORD，例如在 Bash 中关闭命令跟踪后按下例操作。
@@ -40,7 +72,7 @@ cargo run --locked -- backup-zst --dry-run
 两种算法均支持串行导出、多表并发导出和 `--split-primary-key`。
 每个正在工作的写入器都会缓冲 SQL，并将每份结构定义或每个数据分块以流式方式写入独立文件。
 封存前，每个文件都要完成写入、刷新缓冲区并同步到磁盘。Zstd 输出包含帧校验和。
-所有模式使用相同的恢复命令。
+压缩选项不影响恢复命令。
 
 请按示例顺序指定选项，行数上限必须为正数。默认情况下，Rust 的 mysql 驱动使用一个连接，
 开启一个带 WITH CONSISTENT SNAPSHOT 的只读 REPEATABLE READ 事务，对每张表执行一次流式 SELECT。
@@ -56,14 +88,21 @@ SHOW CREATE、对象发现和 AUTO_INCREMENT 计数器不在行快照范围内�
 这些权限范围很广，请使用隔离的测试账号，不得有部分权限撤销或对象过滤。
 两端服务器版本应匹配，库名须区分大小写。请使用普通、相互独立的 InnoDB 表，库名、表名和列名均须符合下文的 ASCII 命名规则。
 如需[分阶段恢复原生备份中的外键](docs/foreign-keys.md)，导出和恢复时均需显式指定 `--foreign-keys`。
-默认拒绝视图、触发器、事件、存储例程、外键、其他存储引擎、生成列和不可见列。
+默认拒绝视图、触发器、事件、存储例程、外键、其他存储引擎和不支持的列类型。
+原生备份支持[显式不可见列和部分 VIRTUAL、STORED 生成列](docs/derived.md)。不可见列要求 MySQL 8.0.23 及以上版本。生成表达式限有符号整数或 DECIMAL 上的精确算术。目标端须关闭自动生成不可见主键。
 备份不包含服务器账号、授权、外部表空间及其他服务器配置。
 DDL 复制自 SHOW CREATE，必须可信且可移植到目标端。
 
 支持 NULL、整数类型（含无符号）、DECIMAL、采用 [latin1、utf8mb3、gbk](docs/charset.md)
 或 utf8mb4 的 CHAR/VARCHAR 和 TEXT 系列、BINARY/VARBINARY 和 BLOB 系列、
-DATE、DATETIME、TIMESTAMP、TIME 以及 [JSON、BIT 和 YEAR](docs/native-types.md)。
-文本和二进制值使用十六进制字面量。其他类型（含浮点和空间类型）、其他文本字符集及不支持的 EXTRA 属性会导致导出失败。
+DATE、DATETIME、TIMESTAMP、TIME、[JSON、BIT、YEAR](docs/native-types.md) 和 [FLOAT、DOUBLE、ENUM、SET](docs/exact-types.md)。
+浮点值须有限，拒绝负零和显式指定小数位。ENUM 使用非零序号，SET 使用位图。读写这些类型请同时升级两端工具。
+文本和二进制值使用十六进制字面量。下述空间类型子集以外的其他类型、其他文本字符集及不支持的 EXTRA 属性会导致导出失败。
+
+### 空间列
+
+[MySQL 8 原生空间类型子集](docs/spatial.md)保留完整几何字节、SRID 0 和 4326、NULL 和空间索引。
+支持在空实例上普通恢复、批量恢复和断点续传。改库名恢复和自定义空间参考系不受支持。
 
 ### 跨时区迁移日期和时间数据
 
@@ -97,7 +136,7 @@ cargo run --locked --bin mydumper-rs -- parallel-backup --database shop --port 3
 ```
 
 如需在请求锁之前检查整个实例上的长时间运行语句，请追加 [`--long-query-guard 30`，还可选用 `--long-query-wait 10`](docs/query-guard.md)。
-这需要直接授予全局 PROCESS 权限。
+这需要直接授予全局 PROCESS 权限。默认保留正在运行的语句。仅当等待时间为正且用 `--kill-long-queries TICKET` 授权时，才可[取消一条专用且已登记的读取](docs/query-guard.md#cancel-one-registered-read)。启用前请评估连接复用的竞态风险。
 
 仅当可以暂停**所有数据库**的写入时，才可在独立的 MySQL 8 实例上使用此模式。
 账号还需要 RELOAD 或适用的 FLUSH_TABLES 权限，才能执行 [FLUSH TABLES WITH READ LOCK](https://dev.mysql.com/doc/refman/8.0/en/flush.html)。
@@ -232,7 +271,7 @@ cargo run --locked -- fixtures/shop --execute --port 3307 --login-path restore_d
 
 有工作线程报告失败后，各线程停止处理新文件，等待运行中的客户端结束。
 先前的变更可能保留，包括失败文件中已执行的部分。请丢弃该实例，换一个全新实例重试。
-登录路径模式不支持回滚、断点恢复、依赖排序、延迟建索引、跨文件保留会话状态或 SQL 沙箱。
+普通表加载不支持回滚、断点恢复、依赖排序、延迟建索引、跨文件保留会话状态或 SQL 沙箱。
 
 ## 断点恢复原生 InnoDB 数据分块
 
