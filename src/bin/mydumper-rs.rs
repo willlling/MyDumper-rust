@@ -98,6 +98,7 @@ struct Dump<'a> {
     written: AtomicUsize,
     cancelled: AtomicBool,
     snapshot: Snapshot,
+    selected: bool,
 }
 
 impl Dump<'_> {
@@ -142,6 +143,9 @@ impl Dump<'_> {
         let (_, mut ddl): (String, String) =
             source(c.query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`")))?
                 .ok_or("missing table")?;
+        if self.selected {
+            selection::check_storage(&ddl)?;
+        }
         type Metadata = (
             String,
             String,
@@ -767,6 +771,9 @@ fn finish(out: BufWriter<Stream<File>>) -> Result<()> {
     Ok(())
 }
 
+#[path = "mydumper-rs/selection.rs"]
+mod selection;
+
 fn run(args: &[String]) -> Result<()> {
     let (args, snapshot) = Snapshot::parse(args);
     if matches!(args,[s] if s=="--help"||s=="-h") {
@@ -776,9 +783,19 @@ fn run(args: &[String]) -> Result<()> {
     let [dir, d, db, rest @ ..] = args else {
         return Err(HELP.into());
     };
-    if dir.starts_with('-') || d != "--database" || !database(db) {
+    if dir.starts_with('-') {
         return Err(HELP.into());
     }
+    let (selection, db, rest) = match d.as_str() {
+        "--database" if database(db) => (None, db.as_str(), rest),
+        "--databases" if snapshot == Snapshot::BackupLock => {
+            let (selection, tail) = selection::Selection::parse(db, rest)?;
+            let first = selection.first();
+            (Some(selection), first, tail)
+        }
+        "--databases" => return Err(selection::HELP.into()),
+        _ => return Err(HELP.into()),
+    };
     let (connection, rest) = myloader_rs::connection::Connection::parse(rest)?;
     let [r, rows, extra @ ..] = rest else {
         return Err(HELP.into());
@@ -804,6 +821,9 @@ fn run(args: &[String]) -> Result<()> {
         }
         _ => (Compression::Plain, extra),
     };
+    if selection.is_some() && (triggers || guard.is_some() || !extra.is_empty()) {
+        return Err(selection::HELP.into());
+    }
     let (extra, capture) = Capture::parse(extra)?;
     let (locked, extra) = locked::parse(extra)?;
     let (threads, split) = parallelism(extra)?;
@@ -828,7 +848,7 @@ fn run(args: &[String]) -> Result<()> {
     } else {
         opts
     };
-    Dump {
+    let dump = Dump {
         triggers,
         guard,
         dir,
@@ -841,14 +861,18 @@ fn run(args: &[String]) -> Result<()> {
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
         snapshot,
+        selected: selection.is_some(),
+    };
+    match selection {
+        Some(selection) => selection.export(dump, opts),
+        None => dump.export(opts, threads, split, capture),
     }
-    .export(opts, threads, split, capture)
 }
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") {
-        println!("{}", locked::HELP);
+        println!("{}\n{}", locked::HELP, selection::HELP);
     }
     match run(&args) {
         Ok(()) if matches!(args.as_slice(), [s] if s == "--help" || s == "-h") => {

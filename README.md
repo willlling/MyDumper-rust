@@ -551,3 +551,7 @@ reader in a failure run. A successful run checks changes on both sides of
 the split and across tables at one restored revision, all IDs and binary
 values, empty and singleton tables, signed and unsigned BIGINT endpoints,
 sparse keys and whole-table fallback on a fresh target.
+
+## Select databases and tables
+
+Use `mydumper-rs backup --databases east,west --include-tables east.items,west.items --port 3306 --rows-per-file 10000 --backup-lock` for one InnoDB row snapshot. See [selection, privileges and isolated restore](docs/selection.md).

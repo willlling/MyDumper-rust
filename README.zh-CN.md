@@ -365,3 +365,7 @@ bash tests/mysql8.sh
 区间测试对同一张表的第 1–4096 行和第 4097–8192 行，检查并发连接的 ID 是否不同以及查询条件是否精确匹配。
 在失败用例中会终止一个读取器。成功用例会在全新目标上验证分界点两侧及不同表的变更是否恢复到相同版本，
 还会检查所有 ID 和二进制值、空表和单行表、有符号和无符号 BIGINT 的边界值、稀疏键以及回退到全表扫描的情况。
+
+## 多库与按表筛选
+
+用 `mydumper-rs backup --databases east,west --include-tables east.items,west.items --port 3306 --rows-per-file 10000 --backup-lock` 从同一个 InnoDB 行快照导出两张同名表。详见[筛选规则、权限和隔离恢复](docs/selection.md)。
