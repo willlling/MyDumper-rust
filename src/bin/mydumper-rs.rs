@@ -101,12 +101,27 @@ struct Dump<'a> {
 }
 
 impl Dump<'_> {
-    fn create(&self, stem: &str) -> Result<BufWriter<Stream<File>>> {
-        let stem = if self.triggers {
-            format!("{stem}.trg")
+    // Only the combined archive enables both catalogs. A separate suffix
+    // prevents older readers from restoring a subset without the catalogs.
+    fn objects(&self) -> bool {
+        self.triggers && self.views
+    }
+
+    fn suffix(&self) -> &'static str {
+        if self.objects() {
+            ".objects"
+        } else if self.triggers {
+            ".trg"
+        } else if self.views {
+            ".views"
+        } else if self.foreign {
+            ".fk"
         } else {
-            stem.to_owned()
-        };
+            ""
+        }
+    }
+
+    fn create(&self, stem: &str) -> Result<BufWriter<Stream<File>>> {
         if self.written.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
             return Err("too many SQL files".into());
         }
@@ -118,13 +133,7 @@ impl Dump<'_> {
             .writer(File::create_new(self.dir.join(format!(
                 "{}{stem}{}.native.sql{}",
                 self.db,
-                if self.views {
-                    ".views"
-                } else if self.foreign {
-                    ".fk"
-                } else {
-                    ""
-                },
+                self.suffix(),
                 self.compression.suffix()
             )))?)?;
         writeln!(out, "{MODE}")?;
@@ -501,7 +510,7 @@ impl Dump<'_> {
             names.push(t);
         }
         if self.views {
-            myloader_rs::views::Views::capture(c, db, &views, self.dir)?;
+            myloader_rs::views::Views::capture(c, db, &views, self.dir, self.objects())?;
         }
         Ok(names)
     }
@@ -536,7 +545,7 @@ impl Dump<'_> {
         };
         let triggers = self
             .triggers
-            .then(|| myloader_rs::triggers::capture(&mut readers[0], self.db))
+            .then(|| myloader_rs::triggers::capture(&mut readers[0], self.db, self.objects()))
             .transpose()?;
         let tables = self.catalog(&mut readers[0])?;
         let counts = if split {
@@ -555,7 +564,13 @@ impl Dump<'_> {
             })?
         };
         // Compare inside the source snapshot, before committing or publishing.
-        if self.foreign {
+        if let Some(set) = triggers.as_ref().filter(|_| self.objects()) {
+            set.verify_objects(
+                self.dir,
+                &mut readers[0],
+                self.written.load(Ordering::Relaxed),
+            )?;
+        } else if self.foreign {
             let keys = Plan::pending_foreign(self.dir)?;
             if self.views {
                 myloader_rs::views::Views::read(self.dir, &keys)?;
@@ -570,6 +585,10 @@ impl Dump<'_> {
         drop(readers);
         for (name, count) in tables.iter().zip(counts) {
             println!("{name}: {count} rows");
+        }
+        if self.objects() {
+            std::fs::remove_file(self.dir.join("dump.partial"))?;
+            return Ok(());
         }
         if let Some(triggers) = triggers {
             triggers.seal(self.dir, self.written.load(Ordering::Relaxed))?;
@@ -770,7 +789,7 @@ fn finish(out: BufWriter<Stream<File>>) -> Result<()> {
 fn run(args: &[String]) -> Result<()> {
     let (args, snapshot) = Snapshot::parse(args);
     if matches!(args,[s] if s=="--help"||s=="-h") {
-        println!("{HELP}\nFor serial staged export append --views (includes foreign keys).\nAppend --snapshot-position local|replica only with --threads and --allow-global-read-lock.");
+        println!("{HELP}\nFor serial InnoDB integer tables with optional foreign keys, views and row triggers append --objects after optional compression.\nFor serial staged export append --views (includes foreign keys).\nAppend --snapshot-position local|replica only with --threads and --allow-global-read-lock.");
         return Ok(());
     }
     let [dir, d, db, rest @ ..] = args else {
@@ -806,7 +825,9 @@ fn run(args: &[String]) -> Result<()> {
     };
     let (extra, capture) = Capture::parse(extra)?;
     let (locked, extra) = locked::parse(extra)?;
-    let (threads, split) = parallelism(extra)?;
+    let objects = extra == ["--objects"];
+    let triggers = triggers || objects;
+    let (threads, split) = parallelism(if objects { &[] } else { extra })?;
     if capture.is_some() && threads == 1 {
         return Err("snapshot position requires --threads 2..16 --allow-global-read-lock".into());
     }
@@ -836,8 +857,8 @@ fn run(args: &[String]) -> Result<()> {
         rows,
         locked,
         compression,
-        foreign: extra == ["--foreign-keys"] || extra == ["--views"],
-        views: extra == ["--views"],
+        foreign: objects || extra == ["--foreign-keys"] || extra == ["--views"],
+        views: objects || extra == ["--views"],
         written: AtomicUsize::new(0),
         cancelled: AtomicBool::new(false),
         snapshot,

@@ -31,13 +31,13 @@ def sql(sock, query):
 
 
 @contextlib.contextmanager
-def server(name):
+def server(name, options):
     root = work / name
     root.mkdir()
     sock = root / "mysql.sock"
     args = ["mysqld", "--no-defaults", f"--datadir={root}/data",
             "--secure-file-priv=NULL", "--skip-networking", "--mysqlx=OFF",
-            f"--socket={sock}", f"--pid-file={root}/pid", "--skip-log-bin"]
+            f"--socket={sock}", f"--pid-file={root}/pid", "--skip-log-bin", *options]
     if docker:
         container = "trg-" + secrets.token_hex(8)
         cmd = ["docker", "run", "--name", container, "--network=none",
@@ -45,6 +45,7 @@ def server(name):
                "--entrypoint", "bash", "mysql:" + binary, "-c",
                '"$@" --initialize-insecure && exec "$@"', "sh", *args]
     else:
+        args.append(f"--basedir={Path(binary).parent}")
         sp.run([*args, "--initialize-insecure"], check=True, timeout=90)
         cmd = args
     p = sp.Popen(cmd)
@@ -232,9 +233,15 @@ def exercise():
     print("interruption, grants, SHOW CREATE, history [5,18] and new writes [5,22,21] passed")
 
 
-with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-    work = Path(tmp)
-    os.environ["MYSQL_TEST_LOGIN_FILE"] = str(work / "absent")
-    os.environ.pop("MYSQL_PWD", None)
-    with server("src") as src, server("dst") as dst:
-        exercise()
+def run(test, *options):
+    global work, src, dst
+    with tempfile.TemporaryDirectory(dir=os.getenv("OBJECT_TEST_TMP", "/tmp")) as tmp:
+        work = Path(tmp)
+        os.environ["MYSQL_TEST_LOGIN_FILE"] = str(work / "absent")
+        os.environ.pop("MYSQL_PWD", None)
+        with server("src", options) as src, server("dst", options) as dst:
+            test()
+
+
+if __name__ == "__main__":
+    run(exercise)
