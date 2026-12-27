@@ -6,24 +6,56 @@
 MyDumper directory backups. The filename conventions and phase ordering come
 from the [MyDumper project's Restore Stages documentation](https://mydumper.github.io/mydumper/docs/html/restore_stages.html).
 This unofficial implementation covers a subset of MyLoader stages.
-For a trusted sealed native backup, [restore under a new database name](docs/remap.md)
-with `-B` on an instance that already contains other databases.
-To [append rows to matching existing InnoDB tables](docs/append.md), use
-`--append-native` on an exclusive target. All chunks share one transaction.
-Never replay an append whose commit outcome is unknown.
+## Choose a backup and restore mode
 
-See [Connection options](docs/connections.md) for `--ssl-mode=VERIFY_IDENTITY`,
-explicit CA bundles, client certificates, Unix sockets and private files. The
-examples below use the original local defaults.
+Use matching MySQL 8 versions and a trusted, immutable dump. Ordinary
+restore needs a fresh, exclusive instance. Choose one mode per backup.
 
-For an exclusive socket-only instance, [replace named InnoDB tables](docs/swap.md)
-with `--replace-tables`. Each original remains under a required new name.
+| Need | Mode and limits |
+| --- | --- |
+| Foreign keys, dependent views and row triggers together | [`--objects`](docs/objects.md) on both sides. Serial InnoDB integer tables, including composite and cyclic keys. Load and verify historical rows before installing triggers. |
+| Individual staged formats | [`--foreign-keys`](docs/foreign-keys.md), [`--views`](docs/views.md) (includes optional foreign keys), or uncompressed [`--triggers`](docs/triggers.md). Use the same single flag on both sides. |
+| MyISAM or MEMORY alongside InnoDB | [`--lock-tables-ddl-frozen SECONDS`](docs/locked.md) blocks writers for a serial export. Freeze DDL and grants. Use `--restore-locked-exclusive` on an empty target. No foreign keys, views, triggers, routines or events. |
+| Restricted routines and events | Separate [`mydumper-programs`](docs/programs.md) archives. Full or programs-only with verified preloaded tables. Requires original definers, scheduler and binlog off. Excludes foreign keys, views and triggers. |
+| Faster ordinary native load | [`--batch-native`](docs/batch-native.md) groups adjacent inserts. Each batch commits independently. Discard the target on failure. |
+| Resume native InnoDB chunks | [`--resumable` then `--resume`](#resume-native-innodb-data-chunks) with the same receipt and exclusive target. DDL cannot resume. |
+| New schema on a populated instance | [`-B`](docs/remap.md) with an unused name. Restricted native DDL, loopback TCP only. |
+| Append to matching existing InnoDB tables | [`--append-native`](docs/append.md) uses one transaction on exclusive loopback TCP. Never replay an unknown commit. |
+| Replace named InnoDB tables | [`--replace-tables`](docs/swap.md) requires a private socket-only instance, explicit target identity and unused staging and retention names. Verify any uncertain rename before further action. |
+
+### Connections and credentials
+
+See [connection options](docs/connections.md). Only `127.0.0.1` can omit
+the CA on TCP. A CA implies `--ssl-mode=VERIFY_IDENTITY`. Other TLS modes
+are rejected. Native TLS trusts only supplied roots. Use a matching SAN
+and supply client cert and key together for mutual TLS. An absolute
+`--socket` excludes host, port and TLS options.
+
+* Export uses `MYDUMPER_USER` and `MYDUMPER_PASSWORD`. Native restore
+  (resume, triggers, objects and programs) uses `MYLOADER_USER` and
+  `MYLOADER_PASSWORD`. Remap, append and swap require these target variables.
+* Ordinary, batch, foreign-key, view and locked restores use Oracle MySQL 8
+  `mysql` with `--login-path NAME` or a private `--defaults-file FILE`.
+  A mode-0600 `[client]` file with user and password can also replace
+  environment credentials except for remap, append and swap. Keep source
+  and target files separate. Never repeat a connection key.
 
 ## Export one database with mydumper-rs
 
-For [same-schema integer row triggers](docs/triggers.md), use
-`--triggers` on both sides. This serial mode restores historical rows
-before creating the triggers and requires the original definer account.
+For [combined objects](docs/objects.md), use separate private files with
+endpoints and the original definer account. Freeze DDL and grants. The
+offline check validates files and dependencies. MySQL checks for orphan
+rows when constraints are added. Discard a failed target, including any
+committed DDL and rows.
+
+```sh
+cargo build --locked
+target/debug/mydumper-rs combined --database shop --defaults-file /private/source.cnf --rows-per-file 500 --compress zstd --objects
+target/debug/myloader-rs combined --dry-run --objects
+target/debug/myloader-rs combined --execute --defaults-file /private/target.cnf --objects
+```
+
+For ordinary tables, use the following loopback example.
 
 Use a trusted, isolated MySQL 8 source on loopback TCP (no TLS) and a new
 output directory under a private, writable parent. Supply MYDUMPER_USER
@@ -57,12 +89,7 @@ Both codecs work with serial export, concurrent tables and
 `--split-primary-key`. Each active writer buffers SQL and streams it into
 one independent file per schema or chunk. Each file is finalized, flushed
 and synced before sealing. Zstd output includes a frame checksum.
-The restore command is identical for all modes.
-
-For [MyISAM and MEMORY alongside InnoDB](docs/locked.md), freeze DDL and
-grants, then explicitly select `--lock-tables-ddl-frozen SECONDS`. This
-serial mode blocks writers and requires `--restore-locked-exclusive` on
-a trusted, empty, exclusive restore instance.
+The compression choice does not change the restore command.
 
 Use the option order shown and a positive row limit. By default the Rust mysql driver
 uses one connection, one read-only REPEATABLE READ transaction with
@@ -103,14 +130,16 @@ Supported values are NULL, integer types including unsigned, DECIMAL,
 utf8mb4 CHAR/VARCHAR and TEXT families, BINARY/VARBINARY and BLOB families,
 DATE, DATETIME, TIMESTAMP, TIME, [JSON, BIT and YEAR](docs/native-types.md)
 and [FLOAT, DOUBLE, ENUM and SET](docs/exact-types.md).
-Text and binary values use hex literals. Other types (including spatial),
+Use finite floating-point values without negative zero or explicit scale.
+ENUM uses nonzero ordinals and SET uses bitmaps. Upgrade both tools for
+these types. Explicit invisible columns require 8.0.23 or later.
+Text and binary values use hex literals. Other types outside the spatial subset below,
 other text charsets and unsupported EXTRA attributes
 fail the export.
 
 ### Spatial columns in trusted native snapshots
 
-The exception to the spatial restriction above is the [MySQL 8 native
-spatial subset](docs/spatial.md). It preserves the complete geometry bytes,
+The [MySQL 8 native spatial subset](docs/spatial.md) preserves the complete geometry bytes,
 SRIDs 0 and 4326, nullable values and spatial indexes. Use ordinary,
 batch or resumable restore to an empty instance. Database remapping and
 custom spatial reference systems are unsupported.
@@ -161,7 +190,7 @@ append [`--long-query-guard 30` and optionally `--long-query-wait 10`](docs/quer
 This requires a direct global PROCESS grant.
 The guard leaves queries running unless you explicitly authorize
 [one dedicated, registered read](docs/query-guard.md#cancel-one-registered-read)
-with `--kill-long-queries TICKET`. Review the connection reuse race before opting in.
+with a positive wait and `--kill-long-queries TICKET`. Review the connection reuse race before opting in.
 
 Only use this on a standalone MySQL 8 instance where you can pause writes
 **across all databases**. The account also needs RELOAD or the applicable
@@ -223,7 +252,7 @@ A failed range aborts the export under the same partial-directory rules.
 
 ### Native integrity checks
 
-Native files use `.native.sql`, `.native.sql.gz` or `.native.sql.zst`.
+Ordinary native files use `.native.sql`, `.native.sql.gz` or `.native.sql.zst`.
 For example, `shop.items.00000.native.sql.gz` is the first gzip chunk. The exporter exclusively creates the directory and files.
 Keep failed output for inspection only and retry with a new path.
 `dump.partial` remains until the last step. After commit, the exporter
@@ -349,7 +378,7 @@ check the reported stage/file, exit status, login settings and server logs.
 After a worker reports failure, workers stop starting files and wait for
 in-flight clients. Earlier changes may persist, including part of the failing
 file. Discard the instance and retry on another fresh one.
-The login-path mode has no rollback, resume, dependency sorting, deferred
+Ordinary table loading has no rollback, resume, dependency sorting, deferred
 indexing, cross-file session state or SQL sandbox.
 
 ## Resume native InnoDB data chunks

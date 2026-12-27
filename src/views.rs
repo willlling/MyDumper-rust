@@ -163,9 +163,23 @@ pub struct Views {
 
 impl Views {
     pub fn read(dir: &Path, keys: &ForeignKeys) -> Result<Self, String> {
+        Self::read_catalog(dir, keys, false)
+    }
+
+    pub(crate) fn read_catalog(
+        dir: &Path,
+        keys: &ForeignKeys,
+        objects: bool,
+    ) -> Result<Self, String> {
         let data = bytes(dir).map_err(|e| e.to_string())?;
         let definitions: Vec<String> = serde_json::from_slice(&data).map_err(|_| INVALID)?;
         let db = &keys.db;
+        if objects && definitions.is_empty() {
+            return Ok(Self {
+                db: db.clone(),
+                ordered: vec![],
+            });
+        }
         let mut columns = BTreeMap::new();
         for sql in keys.schemas.values() {
             let mut table = sql.split_once("CREATE TABLE ").ok_or(INVALID)?.1;
@@ -223,12 +237,18 @@ impl Views {
         })
     }
 
-    pub fn capture(c: &mut Conn, db: &str, names: &[String], dir: &Path) -> Result<(), String> {
+    pub fn capture(
+        c: &mut Conn,
+        db: &str,
+        names: &[String],
+        dir: &Path,
+        objects: bool,
+    ) -> Result<(), String> {
         let account: String = c
             .query_first(access(false))
             .map_err(|_| INVALID)?
             .ok_or("views require direct global SHOW VIEW, TRIGGER and EVENT")?;
-        if names.is_empty() || names.len() > 1024 {
+        if (!objects && names.is_empty()) || names.len() > 1024 {
             return Err("expected 1..1024 views".into());
         }
         let mut definitions = Vec::new();
@@ -255,6 +275,19 @@ impl Views {
             expected.insert((v.name, db.to_owned(), v.parent));
             definitions.push(v.ddl);
         }
+        Self::verify_dependencies(c, db, expected)?;
+        let mut file = File::create_new(dir.join("views.json")).map_err(|e| e.to_string())?;
+        let data = serde_json::to_vec(&definitions).map_err(|_| INVALID)?;
+        file.write_all(&data)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())
+    }
+
+    fn verify_dependencies(
+        c: &mut Conn,
+        db: &str,
+        expected: BTreeSet<(String, String, String)>,
+    ) -> Result<(), String> {
         // Also reject visible inbound dependencies. Only in-schema edges
         // may match the one parent per definition derived above.
         let dependencies: Vec<(String, String, String)> = c
@@ -269,11 +302,52 @@ impl Views {
         {
             return Err("incomplete or cross-schema view dependencies".into());
         }
-        let mut file = File::create_new(dir.join("views.json")).map_err(|e| e.to_string())?;
-        let data = serde_json::to_vec(&definitions).map_err(|_| INVALID)?;
-        file.write_all(&data)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())
+        Ok(())
+    }
+
+    pub(crate) fn check_definer(&self, definer: &str) -> Result<(), String> {
+        if self.ordered.iter().any(|v| v.account != definer) {
+            return Err("view and trigger definers differ".into());
+        }
+        Ok(())
+    }
+
+    pub fn install(&self, c: &mut Conn) -> Result<(), String> {
+        // SHOW CREATE omits qualifications in the current database.
+        c.query_drop("USE information_schema")
+            .map_err(|_| "cannot select catalog")?;
+        c.query_drop(format!("SET NAMES utf8mb4 COLLATE {CONTEXT}"))
+            .map_err(|_| INVALID)?;
+        c.query_drop("SET SESSION sql_quote_show_create=1")
+            .map_err(|_| INVALID)?;
+        for v in &self.ordered {
+            let qualified = format!("`{}`.{}", self.db, quote(&v.name));
+            c.query_drop(&v.ddl)
+                .map_err(|_| format!("CREATE VIEW failed for {qualified}"))?;
+            let actual: (String, String, String, String) = c
+                .query_first(format!("SHOW CREATE VIEW {qualified}"))
+                .map_err(|_| "cannot verify restored view")?
+                .ok_or(INVALID)?;
+            if actual.0 != v.name
+                || actual.1 != v.ddl
+                || actual.2 != "utf8mb4"
+                || actual.3 != CONTEXT
+            {
+                return Err(format!("restored view mismatch for {qualified}"));
+            }
+            c.query_drop(format!("SELECT * FROM {qualified} LIMIT 0"))
+                .map_err(|_| "restored view invalid")?;
+        }
+        let expected = self
+            .ordered
+            .iter()
+            .map(|v| (v.name.clone(), self.db.clone(), v.parent.clone()))
+            .collect();
+        Self::verify_dependencies(c, &self.db, expected)?;
+        c.query_drop(format!("USE `{}`", self.db))
+            .map_err(|_| "cannot select restored database")?;
+        println!("{} views verified", self.ordered.len());
+        Ok(())
     }
 
     pub fn describe(&self) {
@@ -282,9 +356,12 @@ impl Views {
         }
     }
 
-    pub fn preflight(&self, query: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
+    pub fn preflight(
+        &self,
+        query: impl FnOnce(&str) -> Result<String, String>,
+    ) -> Result<(), String> {
         let user = query(&access(true))?;
-        if self.ordered.iter().any(|v| user.trim_end() != v.account) {
+        if user.trim_end().is_empty() || self.ordered.iter().any(|v| user.trim_end() != v.account) {
             return Err(
                 "views require original definer and direct global CREATE, CREATE VIEW, SHOW VIEW, ALTER, INSERT"
                     .into(),

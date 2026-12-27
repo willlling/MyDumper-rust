@@ -1,6 +1,7 @@
 //! The sealed SHOW CREATE TABLE is the single source of declarations.
 //! Only canonical, single-line constraint definitions can become ALTERs.
 use crate::{compression, identifier, Plan, Step};
+use mysql::{prelude::Queryable, Conn};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
@@ -94,7 +95,7 @@ impl Key {
         fn list(v: &[String]) -> String {
             format!("`{}`", v.join("`, `"))
         }
-        format!("SET SESSION foreign_key_checks=1; ALTER TABLE `{db}`.`{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{db}`.`{}` ({}) ON DELETE {} ON UPDATE {}",
+        format!("ALTER TABLE `{db}`.`{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{db}`.`{}` ({}) ON DELETE {} ON UPDATE {}",
         self.child,self.name,list(&self.columns),self.parent,list(&self.referenced),self.delete,self.update)
     }
 }
@@ -236,7 +237,65 @@ impl ForeignKeys {
     }
 
     pub fn alters(&self) -> impl Iterator<Item = String> + '_ {
-        self.keys.values().map(|k| k.alter(&self.db))
+        self.keys
+            .values()
+            .map(|k| format!("SET SESSION foreign_key_checks=1; {}", k.alter(&self.db)))
+    }
+
+    pub(crate) fn validate_tables(
+        &self,
+        tables: &BTreeMap<String, crate::triggers::Table>,
+    ) -> Result<(), String> {
+        for k in self.keys.values() {
+            let child = tables.get(&k.child).ok_or("missing child table")?;
+            let parent = tables.get(&k.parent).ok_or("missing parent table")?;
+            if !parent.unique.contains(&k.referenced)
+                || !child.indexes.iter().any(|idx| idx.starts_with(&k.columns))
+            {
+                return Err(format!(
+                    "missing supporting or unique parent index for {}",
+                    k.name
+                ));
+            }
+            for (local, remote) in k.columns.iter().zip(&k.referenced) {
+                let (ty, nullable) = child
+                    .columns
+                    .get(local)
+                    .ok_or("missing foreign key column")?;
+                let (other, _) = parent
+                    .columns
+                    .get(remote)
+                    .ok_or("missing referenced column")?;
+                if ty != other || (!nullable && (k.delete == "SET NULL" || k.update == "SET NULL"))
+                {
+                    return Err(format!("incompatible column for foreign key {}", k.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_catalog(&self, c: &mut Conn) -> Result<(), String> {
+        let rows: Vec<Option<String>> = c
+            .query(self.query())
+            .map_err(|_| "cannot read foreign key catalog")?;
+        self.verify(rows.iter().map(|row| row.as_deref().unwrap_or_default()))
+    }
+
+    pub fn install(&self, c: &mut Conn) -> Result<(), String> {
+        c.query_drop("SET SESSION foreign_key_checks=1")
+            .map_err(|_| "cannot enable foreign key checks")?;
+        for key in self.keys.values() {
+            c.query_drop(key.alter(&self.db)).map_err(|_| {
+                format!(
+                    "foreign key ALTER failed for {} on {} (check for orphan rows and privileges)",
+                    key.name, key.child
+                )
+            })?;
+        }
+        self.verify_catalog(c)?;
+        println!("{} foreign keys verified", self.keys.len());
+        Ok(())
     }
 
     pub fn query(&self) -> String {
@@ -290,7 +349,7 @@ mod tests {
         let (ddl, keys) = split("a", &sql).unwrap();
         assert_eq!(ddl, format!("{base}{suffix}"));
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].alter("shop"),"SET SESSION foreign_key_checks=1; ALTER TABLE `shop`.`a` ADD CONSTRAINT `rel` FOREIGN KEY (`y`, `x`) REFERENCES `shop`.`z` (`b`, `a`) ON DELETE SET NULL ON UPDATE CASCADE");
+        assert_eq!(keys[0].alter("shop"),"ALTER TABLE `shop`.`a` ADD CONSTRAINT `rel` FOREIGN KEY (`y`, `x`) REFERENCES `shop`.`z` (`b`, `a`) ON DELETE SET NULL ON UPDATE CASCADE");
         for bad in [
             sql.replace("foo'", "foo"),
             sql.replace("foo", "foo,\n  CONSTRAINT injected"),
