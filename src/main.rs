@@ -104,6 +104,26 @@ impl Target {
         } else {
             Default::default()
         };
+        // A restricted catalog could hide a conflict in a later database
+        // until earlier CREATEs have already committed.
+        if plan.is_native()
+            && plan
+                .schemas()
+                .filter(|(_, db)| db.is_none())
+                .nth(1)
+                .is_some()
+        {
+            const ACCESS: &str = "SELECT IF(VERSION() LIKE '8.%' AND @@partial_revokes=0
+                AND @@lower_case_table_names<>1
+                AND LENGTH(CURRENT_USER())-LENGTH(REPLACE(CURRENT_USER(),'@',''))=1
+                AND COUNT(DISTINCT privilege_type)=3,1,0)
+                FROM information_schema.user_privileges
+                WHERE BINARY grantee=CONCAT(CHAR(39),REPLACE(CURRENT_USER(),'@',CONCAT(CHAR(39),'@',CHAR(39))),CHAR(39))
+                AND privilege_type IN ('SELECT','CREATE','INSERT')";
+            if self.query(ACCESS)?.trim() != "1" {
+                return Err("multi-database restore requires MySQL 8, case-preserving names and direct global SELECT, CREATE and INSERT without partial revokes".into());
+            }
+        }
         self.check_empty()?;
         if foreign.is_some() && self.query(VISIBLE)?.trim() != "1" {
             return Err("insufficient foreign key catalog visibility or unsupported target".into());
